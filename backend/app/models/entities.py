@@ -61,6 +61,24 @@ class CompanySource(TimestampMixin, Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     company: Mapped[Company] = relationship(back_populates="sources")
 
+
+class CompanyFolder(TimestampMixin, Base):
+    __tablename__ = "company_folders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+
+
+class CompanyPipeline(TimestampMixin, Base):
+    __tablename__ = "company_pipeline"
+    __table_args__ = (UniqueConstraint("company_id", name="uq_company_pipeline_company"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"), index=True)
+    folder_id: Mapped[int | None] = mapped_column(ForeignKey("company_folders.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="shortlisted", nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text)
+    updated_manually: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
 class HiringSignal(TimestampMixin, Base):
     __tablename__ = "hiring_signals"
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -33,6 +33,18 @@ class CompanyCreate(BaseModel):
     industry: str | None = None
     headquarters: str | None = None
 
+class CompanyFolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+class CompanyFolderRead(ORMModel):
+    id: int
+    name: str
+
+class CompanyPipelineUpdate(BaseModel):
+    folder_id: int | None = None
+    status: str = Field(pattern=r"^(discovered|shortlisted|applied|accepted|rejected)$")
+    notes: str | None = None
+
 class CompanyRead(ORMModel):
     id: int
     name: str
@@ -41,6 +53,10 @@ class CompanyRead(ORMModel):
     industry: str | None
     headquarters: str | None
     is_watched: bool
+    folder_id: int | None = None
+    folder_name: str | None = None
+    pipeline_status: str = "shortlisted"
+    notes: str | None = None
 
 class JobRead(ORMModel):
     id: int

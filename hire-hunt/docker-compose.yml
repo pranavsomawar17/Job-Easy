@@ -1,0 +1,56 @@
+services:
+  db:
+    image: postgres:16
+    container_name: hirehunt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: hirehunt
+      POSTGRES_USER: hirehunt
+      POSTGRES_PASSWORD: hirehunt_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - hirehunt_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hirehunt -d hirehunt"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: hirehunt-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - hirehunt_redisdata:/data
+
+  api:
+    build: ./backend
+    container_name: hirehunt-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://hirehunt:hirehunt_dev_password@db:5432/hirehunt
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    container_name: hirehunt-frontend
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  hirehunt_pgdata:
+  hirehunt_redisdata:

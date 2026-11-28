@@ -1,10 +1,12 @@
 from pathlib import Path
+from fastapi import Depends
+from sqlalchemy.orm import Session
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
 from sqlalchemy.orm import Session
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from app.db.session import get_db
-from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, Job, AgentRun, JobMatch
-from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse)
+from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch
+from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate)
 from app.services.discovery import run_discovery, extract_ats_jobs, verify_job
 from app.services.matching import match_all
 
@@ -77,24 +79,74 @@ async def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_
     db.commit()
     return {"filename": file.filename, "characters_extracted": len(text), "message": "Resume text saved. Review your skills and profile details."}
 
+def _company_payload(db: Session, company: Company):
+    pipeline = db.scalar(select(CompanyPipeline).where(CompanyPipeline.company_id == company.id))
+    folder = db.get(CompanyFolder, pipeline.folder_id) if pipeline and pipeline.folder_id else None
+    return {
+        "id": company.id, "name": company.name, "website": company.website,
+        "careers_url": company.careers_url, "industry": company.industry,
+        "headquarters": company.headquarters, "is_watched": company.is_watched,
+        "folder_id": pipeline.folder_id if pipeline else None,
+        "folder_name": folder.name if folder else None,
+        "pipeline_status": pipeline.status if pipeline else "discovered",
+        "notes": pipeline.notes if pipeline else None,
+    }
+
+@router.get("/company-folders", response_model=list[CompanyFolderRead])
+def list_company_folders(db: Session = Depends(get_db)):
+    return list(db.scalars(select(CompanyFolder).order_by(CompanyFolder.name)).all())
+
+@router.post("/company-folders", response_model=CompanyFolderRead)
+def create_company_folder(payload: CompanyFolderCreate, db: Session = Depends(get_db)):
+    name = payload.name.strip()
+    if not name: raise HTTPException(400, "Folder name cannot be empty")
+    existing = db.scalar(select(CompanyFolder).where(CompanyFolder.name.ilike(name)))
+    if existing: raise HTTPException(409, "A folder with that name already exists")
+    folder = CompanyFolder(name=name); db.add(folder); db.commit(); db.refresh(folder); return folder
+
 @router.get("/companies", response_model=list[CompanyRead])
-def list_companies(watched: bool | None = None, limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
+def list_companies(watched: bool | None = None, folder_id: int | None = None, pipeline_status: str | None = None, q: str | None = None, limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)):
     stmt = select(Company).order_by(Company.updated_at.desc()).limit(limit)
     if watched is not None: stmt = stmt.where(Company.is_watched == watched)
-    return list(db.scalars(stmt).all())
+    if q: stmt = stmt.where(Company.name.ilike(f"%{q}%"))
+    companies = list(db.scalars(stmt).all())
+    output = [_company_payload(db, c) for c in companies]
+    if folder_id is not None: output = [c for c in output if c["folder_id"] == folder_id]
+    if pipeline_status: output = [c for c in output if c["pipeline_status"] == pipeline_status]
+    return output
 
 @router.post("/companies", response_model=CompanyRead)
 def create_company(payload: CompanyCreate, db: Session = Depends(get_db)):
     existing = db.scalar(select(Company).where(Company.name.ilike(payload.name)))
     if existing: raise HTTPException(409, "Company already exists")
     company = Company(**payload.model_dump(), is_watched=True)
-    db.add(company); db.commit(); db.refresh(company); return company
+    db.add(company); db.flush()
+    db.add(CompanyPipeline(company_id=company.id, status="shortlisted", updated_manually=True))
+    db.commit(); db.refresh(company); return _company_payload(db, company)
+
+@router.patch("/companies/{company_id}/pipeline", response_model=CompanyRead)
+def update_company_pipeline(company_id: int, payload: CompanyPipelineUpdate, db: Session = Depends(get_db)):
+    company = db.get(Company, company_id)
+    if not company: raise HTTPException(404, "Company not found")
+    if payload.folder_id is not None and not db.get(CompanyFolder, payload.folder_id):
+        raise HTTPException(404, "Company folder not found")
+    pipeline = db.scalar(select(CompanyPipeline).where(CompanyPipeline.company_id == company_id))
+    if not pipeline:
+        pipeline = CompanyPipeline(company_id=company_id); db.add(pipeline)
+    pipeline.folder_id = payload.folder_id
+    pipeline.status = payload.status
+    pipeline.notes = payload.notes
+    pipeline.updated_manually = True
+    company.is_watched = True
+    db.commit(); db.refresh(company)
+    return _company_payload(db, company)
 
 @router.post("/companies/{company_id}/watch", response_model=CompanyRead)
 def watch_company(company_id: int, db: Session = Depends(get_db)):
     company = db.get(Company, company_id)
     if not company: raise HTTPException(404, "Company not found")
-    company.is_watched = not company.is_watched; db.commit(); db.refresh(company); return company
+    company.is_watched = not company.is_watched
+    db.commit(); db.refresh(company); return _company_payload(db, company)
 
 @router.delete("/companies/{company_id}/watch")
 def unwatch_company(company_id: int, db: Session = Depends(get_db)):
@@ -103,17 +155,31 @@ def unwatch_company(company_id: int, db: Session = Depends(get_db)):
     company.is_watched = False; db.commit(); return {"is_watched": False}
 
 @router.get("/jobs", response_model=list[JobRead])
-def list_jobs(status: str | None = None, domain: str | None = None, location: str | None = None, limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
-    stmt = select(Job, Company.name, JobMatch.score, JobMatch.explanation).join(Company, Company.id == Job.company_id).outerjoin(JobMatch, JobMatch.job_id == Job.id).order_by(Job.created_at.desc()).limit(limit)
+def list_jobs(
+    status: str | None = None, domain: str | None = None, location: str | None = None,
+    q: str | None = None, work_mode: str | None = None, employment_type: str | None = None,
+    ppo_status: str | None = None, min_match_score: float | None = Query(default=None, ge=0, le=100),
+    min_stipend: int | None = Query(default=None, ge=0), max_stipend: int | None = Query(default=None, ge=0),
+    verified_only: bool = False, sort: str = Query(default="recent", pattern="^(recent|match|stipend)$"),
+    limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)
+):
+    stmt = select(Job, Company.name, JobMatch.score, JobMatch.explanation).join(Company, Company.id == Job.company_id).outerjoin(JobMatch, JobMatch.job_id == Job.id)
     if status: stmt = stmt.where(Job.hiring_status == status)
     if domain: stmt = stmt.where(Job.domain.ilike(f"%{domain}%"))
     if location: stmt = stmt.where(Job.location.ilike(f"%{location}%"))
-    rows = db.execute(stmt).all()
+    if q: stmt = stmt.where(or_(Job.title.ilike(f"%{q}%"), Company.name.ilike(f"%{q}%"), Job.description.ilike(f"%{q}%")))
+    if work_mode: stmt = stmt.where(Job.work_mode.ilike(work_mode))
+    if employment_type: stmt = stmt.where(Job.employment_type == employment_type)
+    if ppo_status: stmt = stmt.where(Job.ppo_status == ppo_status)
+    if min_match_score is not None: stmt = stmt.where(JobMatch.score >= min_match_score)
+    if min_stipend is not None: stmt = stmt.where(Job.stipend_max >= min_stipend)
+    if max_stipend is not None: stmt = stmt.where(Job.stipend_min <= max_stipend)
+    if verified_only: stmt = stmt.where(Job.last_verified_at.is_not(None), Job.hiring_status == "active")
+    if sort == "match": stmt = stmt.order_by(JobMatch.score.desc().nullslast(), Job.created_at.desc())
+    elif sort == "stipend": stmt = stmt.order_by(Job.stipend_max.desc().nullslast(), Job.created_at.desc())
+    else: stmt = stmt.order_by(Job.created_at.desc())
+    rows = db.execute(stmt.limit(limit)).all()
     return [{**{c.name: getattr(row[0], c.name) for c in Job.__table__.columns}, "company_name": row[1], "match_score": row[2], "match_explanation": row[3]} for row in rows]
-
-@router.post("/discovery/run", response_model=DiscoveryResponse)
-def start_discovery(payload: DiscoveryRequest, db: Session = Depends(get_db)):
-    return run_discovery(db, payload.query, payload.locations, payload.max_results)
 
 @router.post("/companies/{company_id}/extract")
 def extract_company_jobs(company_id: int, db: Session = Depends(get_db)):
@@ -138,6 +204,18 @@ def verify_all_jobs(limit: int = Query(default=30, ge=1, le=100), db: Session = 
 def run_matching(db: Session = Depends(get_db)):
     count = match_all(db)
     return {"jobs_scored": count, "message": "AI-assisted weighted matching completed."}
+
+@router.post("/discovery/run", response_model=DiscoveryResponse)
+def discovery_run(
+    payload: DiscoveryRequest,
+    db: Session = Depends(get_db),
+):
+    return run_discovery(
+        db=db,
+        query=payload.query,
+        locations=payload.locations,
+        max_results=payload.max_results,
+    )
 
 @router.get("/matches")
 def get_matches(limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
