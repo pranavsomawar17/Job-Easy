@@ -110,6 +110,9 @@ class Job(TimestampMixin, Base):
     eligibility: Mapped[dict] = mapped_column(JSON, default=dict)
     stipend_min: Mapped[int | None] = mapped_column(Integer)
     stipend_max: Mapped[int | None] = mapped_column(Integer)
+    stipend_status: Mapped[str] = mapped_column(String(30), default="undisclosed", nullable=False)
+    stipend_period: Mapped[str | None] = mapped_column(String(30))
+    stipend_evidence: Mapped[str | None] = mapped_column(Text)
     currency: Mapped[str | None] = mapped_column(String(10), default="INR")
     ppo_status: Mapped[str] = mapped_column(String(30), default="unknown")
     hiring_status: Mapped[str] = mapped_column(String(30), default="uncertain", index=True)
@@ -159,6 +162,21 @@ class Application(TimestampMixin, Base):
     applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notes: Mapped[str | None] = mapped_column(Text)
     approval_required: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class ApplicationTracker(TimestampMixin, Base):
+    __tablename__ = "application_tracker"
+    __table_args__ = (UniqueConstraint("job_id", name="uq_application_tracker_job"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True, nullable=True)
+    company_name: Mapped[str | None] = mapped_column(String(255))
+    job_title: Mapped[str | None] = mapped_column(String(255))
+    application_url: Mapped[str | None] = mapped_column(String(1200))
+    status: Mapped[str] = mapped_column(String(40), default="applied", nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status_check_url: Mapped[str | None] = mapped_column(String(1200))
+    notes: Mapped[str | None] = mapped_column(Text)
+
 
 class AgentRun(TimestampMixin, Base):
     __tablename__ = "agent_runs"

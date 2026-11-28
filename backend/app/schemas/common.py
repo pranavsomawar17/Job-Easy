@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -10,7 +11,7 @@ class CandidateProfileCreate(BaseModel):
     specialization: str | None = None
     graduation_year: int | None = Field(default=None, ge=2000, le=2100)
     cgpa: float | None = Field(default=None, ge=0, le=10)
-    preferred_locations: list[str] = Field(default_factory=lambda: ["India", "Remote worldwide"])
+    preferred_locations: list[str] = Field(default_factory=lambda: ["India", "Pune", "Mumbai", "Bengaluru", "Hyderabad", "Remote India"])
     preferred_domains: list[str] = Field(default_factory=lambda: ["Software Engineering", "Backend Development", "AI / ML", "Data Analytics", "Android Development", "Frontend Development"])
     work_modes: list[str] = Field(default_factory=lambda: ["remote", "hybrid", "onsite"])
 
@@ -65,12 +66,19 @@ class JobRead(ORMModel):
     description: str | None = None
     domain: str | None
     location: str | None
+    country: str | None = None
     work_mode: str | None
     employment_type: str
     ppo_status: str
     hiring_status: str
     application_url: str | None
     required_skills: list[str]
+    stipend_min: int | None = None
+    stipend_max: int | None = None
+    currency: str | None = None
+    stipend_status: str = "undisclosed"
+    stipend_period: str | None = None
+    stipend_evidence: str | None = None
     last_verified_at: Any | None
     match_score: float | None = None
     match_explanation: str | None = None
@@ -100,3 +108,33 @@ class MatchRead(BaseModel):
     score: float
     breakdown: dict[str, float]
     explanation: str
+
+
+class ApplicationCreate(BaseModel):
+    job_id: int | None = None
+    company_name: str | None = None
+    job_title: str | None = None
+    application_url: str | None = None
+    status: str = Field(default="applied", pattern=r"^(saved|applied|assessment|interview|selected|rejected|withdrawn)$")
+    applied_at: datetime | None = None
+    status_check_url: str | None = None
+    notes: str | None = None
+
+
+class ApplicationUpdate(BaseModel):
+    status: str = Field(pattern=r"^(saved|applied|assessment|interview|selected|rejected|withdrawn)$")
+    applied_at: datetime | None = None
+    status_check_url: str | None = None
+    notes: str | None = None
+
+
+class ApplicationRead(ORMModel):
+    id: int
+    job_id: int | None
+    company_name: str
+    job_title: str
+    application_url: str | None
+    status: str
+    applied_at: Any | None
+    status_check_url: str | None
+    notes: str | None

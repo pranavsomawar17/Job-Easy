@@ -5,8 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, 
 from sqlalchemy.orm import Session
 from sqlalchemy import select, or_
 from app.db.session import get_db
-from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch
-from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate)
+from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch, ApplicationTracker
+from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate, ApplicationCreate, ApplicationUpdate, ApplicationRead)
 from app.services.discovery import run_discovery, extract_ats_jobs, verify_job
 from app.services.matching import match_all
 
@@ -158,7 +158,7 @@ def unwatch_company(company_id: int, db: Session = Depends(get_db)):
 def list_jobs(
     status: str | None = None, domain: str | None = None, location: str | None = None,
     q: str | None = None, work_mode: str | None = None, employment_type: str | None = None,
-    ppo_status: str | None = None, min_match_score: float | None = Query(default=None, ge=0, le=100),
+    ppo_status: str | None = None, stipend_status: str | None = None, min_match_score: float | None = Query(default=None, ge=0, le=100),
     min_stipend: int | None = Query(default=None, ge=0), max_stipend: int | None = Query(default=None, ge=0),
     verified_only: bool = False, sort: str = Query(default="recent", pattern="^(recent|match|stipend)$"),
     limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)
@@ -171,8 +171,9 @@ def list_jobs(
     if work_mode: stmt = stmt.where(Job.work_mode.ilike(work_mode))
     if employment_type: stmt = stmt.where(Job.employment_type == employment_type)
     if ppo_status: stmt = stmt.where(Job.ppo_status == ppo_status)
+    if stipend_status: stmt = stmt.where(Job.stipend_status == stipend_status)
     if min_match_score is not None: stmt = stmt.where(JobMatch.score >= min_match_score)
-    if min_stipend is not None: stmt = stmt.where(Job.stipend_max >= min_stipend)
+    if min_stipend is not None: stmt = stmt.where(Job.stipend_max >= min_stipend, Job.currency == "INR")
     if max_stipend is not None: stmt = stmt.where(Job.stipend_min <= max_stipend)
     if verified_only: stmt = stmt.where(Job.last_verified_at.is_not(None), Job.hiring_status == "active")
     if sort == "match": stmt = stmt.order_by(JobMatch.score.desc().nullslast(), Job.created_at.desc())
@@ -199,6 +200,77 @@ def verify_all_jobs(limit: int = Query(default=30, ge=1, le=100), db: Session = 
     jobs = db.scalars(select(Job).where(Job.hiring_status != "closed").order_by(Job.created_at.desc()).limit(limit)).all()
     results = [{"job_id": job.id, **verify_job(db, job)} for job in jobs]
     db.commit(); return {"checked": len(results), "results": results}
+
+@router.get("/applications", response_model=list[ApplicationRead])
+def list_applications(db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(ApplicationTracker, Job, Company.name)
+        .outerjoin(Job, Job.id == ApplicationTracker.job_id)
+        .outerjoin(Company, Company.id == Job.company_id)
+        .order_by(ApplicationTracker.updated_at.desc())
+    ).all()
+    return [{
+        "id": app.id, "job_id": app.job_id,
+        "company_name": app.company_name or company_name or "Unknown company",
+        "job_title": app.job_title or (job.title if job else "Role not specified"),
+        "application_url": app.application_url or (job.application_url if job else None),
+        "status": app.status, "applied_at": app.applied_at,
+        "status_check_url": app.status_check_url, "notes": app.notes,
+    } for app, job, company_name in rows]
+
+
+@router.post("/applications", response_model=ApplicationRead)
+def create_application(payload: ApplicationCreate, db: Session = Depends(get_db)):
+    job = db.get(Job, payload.job_id) if payload.job_id is not None else None
+    if payload.job_id is not None and not job:
+        raise HTTPException(404, "Job not found")
+    company_name = payload.company_name or (db.get(Company, job.company_id).name if job else None)
+    job_title = payload.job_title or (job.title if job else None)
+    if not company_name or not company_name.strip() or not job_title or not job_title.strip():
+        raise HTTPException(400, "Company name and job title are required for a manual application")
+    if payload.application_url and not payload.application_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Application URL must start with http:// or https://")
+    if payload.status_check_url and not payload.status_check_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Status-check URL must start with http:// or https://")
+    if payload.job_id is not None:
+        existing = db.scalar(select(ApplicationTracker).where(ApplicationTracker.job_id == payload.job_id))
+        if existing:
+            raise HTTPException(409, "This job is already in your application tracker")
+    tracker = ApplicationTracker(
+        job_id=payload.job_id, company_name=company_name.strip(), job_title=job_title.strip(),
+        application_url=payload.application_url or (job.application_url if job else None),
+        status=payload.status, applied_at=payload.applied_at,
+        status_check_url=payload.status_check_url, notes=payload.notes,
+    )
+    db.add(tracker)
+    db.commit()
+    db.refresh(tracker)
+    return {"id": tracker.id, "job_id": tracker.job_id, "company_name": tracker.company_name,
+            "job_title": tracker.job_title, "application_url": tracker.application_url,
+            "status": tracker.status, "applied_at": tracker.applied_at,
+            "status_check_url": tracker.status_check_url, "notes": tracker.notes}
+
+
+@router.patch("/applications/{application_id}", response_model=ApplicationRead)
+def update_application(application_id: int, payload: ApplicationUpdate, db: Session = Depends(get_db)):
+    tracker = db.get(ApplicationTracker, application_id)
+    if not tracker:
+        raise HTTPException(404, "Application not found")
+    if payload.status_check_url and not payload.status_check_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Status-check URL must start with http:// or https://")
+    for key, value in payload.model_dump().items():
+        setattr(tracker, key, value)
+    db.commit()
+    db.refresh(tracker)
+    job = db.get(Job, tracker.job_id) if tracker.job_id else None
+    company = db.get(Company, job.company_id) if job else None
+    return {"id": tracker.id, "job_id": tracker.job_id,
+            "company_name": tracker.company_name or (company.name if company else "Unknown company"),
+            "job_title": tracker.job_title or (job.title if job else "Role not specified"),
+            "application_url": tracker.application_url or (job.application_url if job else None),
+            "status": tracker.status, "applied_at": tracker.applied_at,
+            "status_check_url": tracker.status_check_url, "notes": tracker.notes}
+
 
 @router.post("/matching/run")
 def run_matching(db: Session = Depends(get_db)):

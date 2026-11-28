@@ -8,6 +8,97 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models import CandidateProfile, Company, CompanySource, Job, JobSource, JobVerification, AgentRun
 
+
+INDIA_TERMS = (
+    "india", "pune", "mumbai", "bengaluru", "bangalore", "hyderabad",
+    "delhi", "gurugram", "gurgaon", "noida", "chennai", "kolkata",
+    "ahmedabad", "jaipur", "kochi", "indore", "nagpur", "remote india",
+)
+FOREIGN_TERMS = (
+    "united states", "usa", "u.s.", "united kingdom", "uk", "canada",
+    "australia", "germany", "france", "singapore", "ireland", "netherlands",
+    "switzerland", "poland", "uae", "dubai", "new york", "california",
+    "london", "toronto", "sydney", "berlin",
+)
+
+def _india_relevant(location: str | None, content: str, title: str = "") -> bool:
+    loc = (location or "").lower()
+    text = f"{title} {content}".lower()
+    if any(term in loc for term in INDIA_TERMS):
+        return True
+    if any(term in loc for term in ("remote", "work from home", "anywhere")):
+        return any(term in text for term in ("india", "indian residents", "based in india", "within india"))
+    if any(term in loc for term in FOREIGN_TERMS) and "india" not in loc:
+        return False
+    # For listings without a structured location, require explicit India evidence.
+    return any(term in text for term in INDIA_TERMS) or "india" in loc
+
+def _stipend_details(content: str, title: str = "") -> dict:
+    text = f"{title} {content or ''}"
+    low = text.lower()
+    unpaid_patterns = (
+        r"\bunpaid internship\b", r"\bwithout (any )?stipend\b",
+        r"\bno stipend\b", r"\bnot (a )?paid internship\b",
+        r"\bvolunteer(?:ing)? (?:role|position|internship)\b",
+        r"\bwithout compensation\b", r"\bno monetary compensation\b",
+    )
+    unpaid = any(re.search(p, low) for p in unpaid_patterns)
+    amount_pattern = re.search(
+        r"(?:₹|rs\.?\s*|inr\s*)(\d[\d,]*(?:\.\d+)?)\s*(k)?"
+        r"(?:\s*(?:-|to)\s*(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d+)?)\s*(k)?)?",
+        low, re.I
+    )
+    if not amount_pattern:
+        amount_pattern = re.search(
+            r"(?:stipend|salary|compensation)[^\d]{0,25}(\d[\d,]*(?:\.\d+)?)\s*(k)?"
+            r"(?:\s*(?:-|to)\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?)?",
+            low, re.I
+        )
+    undisclosed_markers = (
+        "stipend not disclosed", "stipend not mentioned", "stipend not specified",
+        "compensation not disclosed", "salary not disclosed", "amount not disclosed",
+        "no information about stipend",
+    )
+    explicitly_undisclosed = any(x in low for x in undisclosed_markers)
+    explicit_paid = bool(re.search(r"\bpaid internship\b|\bpaid role\b|\bpaid position\b", low)) or any(x in low for x in (
+        "stipend of", "stipend:", "stipend is", "stipend will be", "stipend provided", "stipend offered", "monthly stipend",
+        "salary", "compensation of", "remuneration", "monthly pay", "per month",
+        "per annum", "per year"
+    )) or bool(amount_pattern)
+    if unpaid and (explicit_paid or amount_pattern):
+        status = "unclear"
+    elif unpaid:
+        status = "unpaid"
+    elif explicitly_undisclosed and not amount_pattern:
+        status = "undisclosed"
+    elif explicit_paid:
+        status = "paid"
+    else:
+        status = "undisclosed"
+
+    currency = "INR" if re.search(r"₹|\brs\.?\s*|\binr\b", low) else ("USD" if "$" in low or " usd" in low else None)
+    def amount(value, is_k=False):
+        if not value:
+            return None
+        number = float(value.replace(",", ""))
+        if is_k:
+            number *= 1000
+        return int(number)
+    minimum = maximum = None
+    if amount_pattern:
+        minimum = amount(amount_pattern.group(1), bool(amount_pattern.group(2)))
+        maximum = amount(amount_pattern.group(3), bool(amount_pattern.group(4))) if amount_pattern.group(3) else minimum
+    period = "monthly" if any(x in low for x in ("/month", "per month", "monthly", "a month")) else ("yearly" if any(x in low for x in ("/year", "per year", "annum", "annually")) else ("one_time" if any(x in low for x in ("one-time", "one time", "total stipend")) else None))
+    evidence = None
+    for term in ("unpaid", "stipend", "salary", "compensation", "₹", "inr", "rs."):
+        idx = low.find(term)
+        if idx >= 0:
+            evidence = text[max(0, idx-100):min(len(text), idx+180)].strip()
+            break
+    return {"stipend_status": status, "stipend_min": minimum, "stipend_max": maximum,
+            "currency": currency,
+            "stipend_period": period, "stipend_evidence": evidence}
+
 JOB_TERMS = ("intern", "internship", "graduate", "trainee", "fresher", "junior", "entry level", "software engineer", "developer", "data analyst", "machine learning")
 
 def _domain_name(url: str) -> str:
@@ -149,6 +240,10 @@ def extract_ats_jobs(db: Session, company: Company) -> int:
                 if not job:
                     job = Job(company_id=company.id, title=title[:255], normalized_title=normalized, description=p.get("content", "")[:12000], location=p.get("location") or "Not specified", employment_type=_infer_type(title, p.get("content", "")), hiring_status="active", ppo_status=_ppo_status(p.get("content", "")), application_url=p.get("url"), last_verified_at=datetime.now(timezone.utc), required_skills=_extract_skills(p.get("content", "")))
                     db.add(job); db.flush(); count += 1
+                else:
+                    for key, value in stipend.items():
+                        if value is not None:
+                            setattr(job, key, value)
                 source_url = p.get("url") or url
                 if not db.scalar(select(JobSource).where(JobSource.job_id == job.id, JobSource.source_url == source_url)):
                     db.add(JobSource(job_id=job.id, source_name="Greenhouse" if match else "Lever", source_url=source_url, evidence_excerpt=p.get("content", "")[:1500]))

@@ -5,12 +5,15 @@ An extensible internship, graduate-role and early-career opportunity discovery p
 ## Implemented in this milestone
 
 1. **Candidate profile APIs** — create/update profile, manage skills, upload PDF/DOCX/TXT resume and extract text.
-2. **React UI** — overview, job explorer, companies/shortlist, discovery monitor and profile pages.
+2. **React UI** — overview, job explorer, company workspace, application tracker, discovery monitor and profile pages.
 3. **Company and vacancy discovery** — Tavily search queries derived from profile domains and preferred locations; discovered employers are stored separately from the manual shortlist.
 4. **Vacancy extraction and verification** — public Greenhouse and Lever board APIs where a board URL can be identified; job-specific evidence checks and verification history. HTTP 200 alone is not treated as proof that a vacancy is active.
 5. **AI-assisted matching** — weighted skills/domain/education/experience/location/internship-PPO scoring. If `OPENAI_API_KEY` is configured, an LLM adds a conservative fit assessment and explanation. Explicit eligibility conflicts cap the score.
-6. **Advanced vacancy filters** — keyword, employment type, domain, location, work mode, PPO evidence, hiring status, minimum match score, minimum stipend, verified-active-only and sorting by match/recent/stipend.
-7. **Manual company workspace** — create custom company folders, assign shortlisted companies to folders and manually set each company's pipeline status to `discovered`, `shortlisted`, `applied`, `accepted` or `rejected`. These statuses are never inferred or changed by the AI.
+6. **Compensation detection** — classify internships as paid, unpaid, undisclosed or unclear; extract INR stipend ranges, period and supporting text where present. This is evidence-based text extraction, not a guarantee; always inspect the source listing.
+7. **India-first discovery** — search India-based cities and remote roles explicitly open to India-based applicants; worldwide-only remote roles are not targeted.
+8. **Advanced vacancy filters** — keyword, employment type, domain, location, work mode, PPO evidence, hiring status, stipend classification, minimum match score, minimum stipend, verified-active-only and sorting by match/recent/stipend.
+9. **Application tracker** — manually record job applications, update assessment/interview/selected/rejected status, save a candidate-portal status-check URL and notes. It does not automatically read employer decisions or submit applications.
+10. **Manual company workspace** — create custom company folders, assign shortlisted companies to folders and manually set each company's pipeline status to `discovered`, `shortlisted`, `applied`, `accepted` or `rejected`. These statuses are never inferred or changed by the AI.
 
 Application submission is deliberately not automated. The user reviews the vacancy and applies manually.
 
@@ -105,8 +108,8 @@ Open the UI at http://localhost:5173 and API docs at http://localhost:8000/docs.
 3. Add your target domains, graduation year, CGPA and preferred locations.
 4. Open **Discover jobs** and run discovery. Results are saved with their source URLs.
 5. Open **Companies** to shortlist employers manually. Discovered companies are not automatically added to your shortlist.
-6. Use the filters in **Discover jobs** to narrow opportunities by role, domain, location, work mode, PPO status, vacancy status, match score, stipend and verification.
-7. In **Companies**, create folders (for example `Dream companies`, `Apply this month`, `Pune`, `Remote`) and move companies between them. Set each company's status manually to Shortlisted, Applied, Accepted or Rejected (newly discovered companies remain Discovered until you change them).
+6. Open **Application tracker** to review applications, manually update assessment/interview/selected/rejected status, and save the employer candidate-portal URL used to check your status.\n7. Use the filters in **Discover jobs** to narrow opportunities by role, domain, location, work mode, PPO status, vacancy status, match score, stipend and verification.
+8. In **Companies**, create folders (for example `Dream companies`, `Apply this month`, `Pune`, `Remote`) and move companies between them. Set each company's status manually to Shortlisted, Applied, Accepted or Rejected (newly discovered companies remain Discovered until you change them).
 
 Example profile request:
 
@@ -119,7 +122,7 @@ curl -X POST http://localhost:8000/api/v1/profile \
     "specialization":"AI & Data Analytics",
     "graduation_year":2027,
     "cgpa":8.39,
-    "preferred_locations":["India","Remote worldwide","Pune"],
+    "preferred_locations":["India","Pune","Mumbai","Bengaluru","Hyderabad","Remote India"],
     "preferred_domains":["Software Engineering","Backend Development","AI / ML","Data Analytics","Android Development","Frontend Development"],
     "work_modes":["remote","hybrid","onsite"]
   }'
@@ -133,10 +136,12 @@ curl -X POST http://localhost:8000/api/v1/profile \
 - `POST /api/v1/profile/resume`
 - `GET/POST /api/v1/companies`
 - `GET/POST /api/v1/company-folders`
+- `GET/POST /api/v1/applications`
+- `PATCH /api/v1/applications/{application_id}`
 - `PATCH /api/v1/companies/{company_id}/pipeline` (manual folder, status and notes)
 - `POST /api/v1/companies/{company_id}/watch`
 - `POST /api/v1/companies/{company_id}/extract`
-- `GET /api/v1/jobs` (supports `q`, `domain`, `location`, `work_mode`, `employment_type`, `ppo_status`, `min_match_score`, `min_stipend`, `max_stipend`, `verified_only` and `sort`)
+- `GET /api/v1/jobs` (supports `q`, `domain`, `location`, `work_mode`, `employment_type`, `ppo_status`, `min_match_score`, `min_stipend`, `max_stipend`, `stipend_status`, `verified_only` and `sort`)
 - `POST /api/v1/discovery/run`
 - `POST /api/v1/jobs/{job_id}/verify`
 - `POST /api/v1/jobs/verify-all`
@@ -149,12 +154,14 @@ curl -X POST http://localhost:8000/api/v1/profile \
 - Tavily is the live web discovery provider. Without `TAVILY_API_KEY`, discovery returns `needs_configuration`; it does not fabricate jobs.
 - Greenhouse and Lever extraction is attempted when a supported public board URL is discovered. Other career sites remain represented by their source URL until a site-specific extractor is added.
 - Vacancy verification looks for job-specific text or explicit closed/expired wording. A reachable page alone is not enough. Ambiguous pages remain `uncertain` and need human review.
+- Stipend status is `paid`, `unpaid`, `undisclosed` or `unclear`, based on listing wording. Evidence is stored when a compensation phrase is found. An absent stipend amount is not treated as proof of unpaid work.
+- Discovery queries prioritize India-based roles and remote roles explicitly mentioning India eligibility. Location snippets can be incomplete, so check the original posting before applying.
 - PPO status is `confirmed`, `indicated` or `unknown` based on source wording. Internship listings do not imply PPO.
 - Respect website terms, robots.txt and rate limits. Do not bypass logins, CAPTCHAs or anti-bot controls.
 - Matching is an assistive ranking, not a guarantee of eligibility. Check the original listing before applying.
 
 ## Development notes
 
-- SQLAlchemy creates tables at API startup for local development. This update adds `company_folders` and `company_pipeline` tables without changing existing company/job columns, so the normal startup table creation is sufficient for existing local databases. Add Alembic migrations before production deployments.
+- SQLAlchemy creates tables at API startup for local development. This update creates the `application_tracker` table and additively adds `stipend_status`, `stipend_period` and `stipend_evidence` columns to existing `jobs` tables. Existing company, job, folder and pipeline records are preserved. Add Alembic migrations before production deployments.
 - The current discovery run is an on-demand API action. Scheduled recurring discovery and notifications are a follow-up milestone.
-- No job applications are submitted automatically; the UI links to the employer's original application page.
+- No job applications are submitted automatically. The Application Tracker stores manual status updates and a user-provided candidate-portal link; it cannot automatically detect an employer's approval/rejection decision.

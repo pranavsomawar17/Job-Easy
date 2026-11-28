@@ -3,3 +3,31 @@
 
 /* Advanced job filters and manual company pipeline */
 .filter-panel{background:#111522;border:1px solid #272d40;border-radius:14px;padding:18px;margin:18px 0 16px}.filter-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.filter-grid label,.company-controls label{display:flex;flex-direction:column;gap:6px;color:#aeb5c8;font-size:11px;font-weight:650;letter-spacing:.02em}.filter-grid input,.filter-grid select,.folder-toolbar input,.folder-toolbar select,.company-controls select{width:100%;min-width:0;background:#0b0f1a;border:1px solid #30374d;color:#e8eaf2;border-radius:8px;padding:10px 11px;font:inherit;font-size:12px;outline:none}.filter-grid input:focus,.filter-grid select:focus,.folder-toolbar input:focus,.company-controls select:focus{border-color:#8885ff}.filter-footer{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid #282e40}.check-filter{display:flex;align-items:center;gap:8px;color:#c1c6d5;font-size:12px}.check-filter input{accent-color:#8b88ff}.filter-actions{display:flex;gap:8px;flex-wrap:wrap}.folder-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#111522;border:1px solid #272d40;border-radius:12px;padding:13px;margin:16px 0 10px}.folder-create,.folder-filters{display:flex;gap:8px;align-items:center;min-width:0}.folder-create input{min-width:220px}.folder-filters select{min-width:145px}.folder-summary{display:flex;gap:18px;color:#8e97ad;font-size:11px;margin:12px 2px 15px}.company-work-card{align-items:flex-start;gap:12px}.company-work-card .company-info{flex:1;min-width:150px}.company-controls{display:flex;gap:8px;min-width:230px}.company-controls label{flex:1;min-width:0}.company-controls select{padding:8px 7px}.company-controls select.pipeline-applied{border-color:#8b82d9}.company-controls select.pipeline-accepted{border-color:#3a9b77;color:#9ee4c6}.company-controls select.pipeline-rejected{border-color:#a95f6c;color:#f1a8b3}.company-card-actions{display:flex;align-items:center;gap:8px;margin-left:auto}.company-card-actions .link-btn{white-space:nowrap}@media(max-width:1050px){.filter-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.folder-toolbar{align-items:stretch;flex-direction:column}.folder-create input{flex:1}.company-work-card{flex-wrap:wrap}.company-controls{flex:1}.company-card-actions{margin-left:0}}@media(max-width:680px){.filter-grid{grid-template-columns:1fr}.filter-footer{align-items:flex-start;flex-direction:column}.filter-actions{width:100%}.folder-create,.folder-filters{width:100%;flex-wrap:wrap}.folder-create input{min-width:0;flex:1}.folder-filters select{flex:1;min-width:0}.company-controls{width:100%;min-width:0}.company-card-actions{width:100%;flex-wrap:wrap}.folder-summary{flex-wrap:wrap;gap:8px 14px}}
+
+
+/* Compensation classification and application tracker */
+.stipend-pill{display:inline-flex;align-items:center;padding:4px 8px;border-radius:999px;font-size:10px;font-weight:700;background:#252b3a;color:#aeb8ca}
+.stipend-pill.paid{background:#173b31;color:#8fe0bb}
+.stipend-pill.unpaid{background:#40252d;color:#f0a2ad}
+.stipend-pill.unclear{background:#44351e;color:#f2c77d}
+.stipend-pill.undisclosed{background:#292d3a;color:#aeb8ca}
+.application-list{display:grid;gap:13px}
+.application-card{background:#111522;border:1px solid #2b3348;border-radius:12px;padding:17px}
+.application-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:15px}
+.application-heading h3{margin:0;color:#edf0fa;font-size:15px}
+.application-heading p{margin:5px 0 0;color:#929db4;font-size:11px}
+.application-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.application-fields label{display:flex;flex-direction:column;gap:6px;color:#aeb5c8;font-size:11px}
+.application-fields input,.application-fields select{min-width:0;background:#0b0f1a;border:1px solid #30374d;color:#e8eaf2;border-radius:8px;padding:10px;font:inherit;font-size:12px}
+.application-url{grid-column:span 1}
+.application-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid #282e40}
+.application-actions .primary{margin-left:auto}
+.status.assessment{background:#3a3156;color:#c7b6ff}.status.interview{background:#40351f;color:#f2cf8b}.status.selected{background:#173b31;color:#8fe0bb}.status.withdrawn{background:#303646;color:#aeb8ca}
+@media(max-width:680px){.application-fields{grid-template-columns:1fr}.application-url{grid-column:auto}.application-actions .primary{margin-left:0}}
+
+.stipend-evidence{margin:8px 0 0 0;color:#8f9bb2;font-size:10px;line-height:1.5}
+
+.application-add{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;padding:14px;background:#111522;border:1px solid #2b3348;border-radius:12px;margin:14px 0}
+.application-add input{min-width:0;background:#0b0f1a;border:1px solid #30374d;color:#e8eaf2;border-radius:8px;padding:10px;font:inherit;font-size:12px}
+.application-add button{justify-self:start}
+@media(max-width:680px){.application-add{grid-template-columns:1fr}}
