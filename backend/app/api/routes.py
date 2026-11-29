@@ -12,6 +12,29 @@ from app.services.matching import match_all
 
 router = APIRouter()
 
+
+def _canonical_filter(value: str | None) -> str | None:
+    if value is None:
+        return None
+    raw = " ".join(value.lower().replace("/", " ").replace("-", " ").replace("&", " ").split())
+    aliases = {
+        "in": "india", "ind": "india", "bharat": "india",
+        "usa": "united states", "us": "united states", "uk": "united kingdom", "gb": "united kingdom",
+        "ai ml": "artificial intelligence machine learning", "artificial intelligence": "artificial intelligence machine learning",
+        "onsite": "on site", "work from home": "remote", "wfh": "remote",
+        "not disclosed": "undisclosed", "not mentioned": "undisclosed",
+        "fresher": "graduate", "new grad": "graduate", "entry level": "graduate", "intern": "internship", "full time": "full_time",
+    }
+    return aliases.get(raw, raw)
+
+
+def _country_filter_values(value: str) -> set[str]:
+    canonical = _canonical_filter(value)
+    if canonical == "india": return {"india", "in", "ind", "bharat"}
+    if canonical == "united states": return {"united states", "united states of america", "usa", "us"}
+    if canonical == "united kingdom": return {"united kingdom", "uk", "gb", "gbr"}
+    return {canonical or value.lower()}
+
 @router.get("/health")
 def health(): return {"status": "ok", "service": "hirehunt-api"}
 
@@ -156,7 +179,7 @@ def unwatch_company(company_id: int, db: Session = Depends(get_db)):
 
 @router.get("/jobs", response_model=list[JobRead])
 def list_jobs(
-    status: str | None = None, domain: str | None = None, location: str | None = None,
+    status: str | None = None, domain: str | None = None, location: str | None = None, country: str | None = None,
     q: str | None = None, work_mode: str | None = None, employment_type: str | None = None,
     ppo_status: str | None = None, stipend_status: str | None = None, min_match_score: float | None = Query(default=None, ge=0, le=100),
     min_stipend: int | None = Query(default=None, ge=0), max_stipend: int | None = Query(default=None, ge=0),
@@ -164,14 +187,35 @@ def list_jobs(
     limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)
 ):
     stmt = select(Job, Company.name, JobMatch.score, JobMatch.explanation).join(Company, Company.id == Job.company_id).outerjoin(JobMatch, JobMatch.job_id == Job.id)
-    if status: stmt = stmt.where(Job.hiring_status == status)
-    if domain: stmt = stmt.where(Job.domain.ilike(f"%{domain}%"))
-    if location: stmt = stmt.where(Job.location.ilike(f"%{location}%"))
+    if status: stmt = stmt.where(Job.hiring_status == _canonical_filter(status))
+    if domain:
+        canonical_domain = _canonical_filter(domain)
+        if canonical_domain == "artificial intelligence machine learning":
+            stmt = stmt.where(or_(Job.domain.ilike("%AI%"), Job.domain.ilike("%machine learning%"), Job.title.ilike("%AI%"), Job.title.ilike("%machine learning%"), Job.description.ilike("%machine learning%")))
+        else:
+            stmt = stmt.where(or_(Job.domain.ilike(f"%{domain}%"), Job.title.ilike(f"%{domain}%"), Job.description.ilike(f"%{domain}%")))
+    if location:
+        canonical_location = _canonical_filter(location)
+        if canonical_location == "india":
+            stmt = stmt.where(or_(Job.country.ilike("%india%"), Job.country.ilike("%ind%"), Job.location.ilike("%india%"), Job.location.ilike("%pune%"), Job.location.ilike("%mumbai%"), Job.location.ilike("%bengaluru%"), Job.location.ilike("%bangalore%"), Job.location.ilike("%hyderabad%"), Job.location.ilike("%delhi%"), Job.location.ilike("%noida%"), Job.location.ilike("%chennai%")))
+        else:
+            stmt = stmt.where(Job.location.ilike(f"%{location}%"))
+    if country:
+        country_values = _country_filter_values(country)
+        country_conditions = [Job.country.ilike(f"%{value}%") for value in country_values]
+        if _canonical_filter(country) == "india":
+            country_conditions.extend([Job.location.ilike(f"%{city}%") for city in ("India", "Pune", "Mumbai", "Bengaluru", "Bangalore", "Hyderabad", "Delhi", "Noida", "Chennai", "Kolkata")])
+        stmt = stmt.where(or_(*country_conditions))
     if q: stmt = stmt.where(or_(Job.title.ilike(f"%{q}%"), Company.name.ilike(f"%{q}%"), Job.description.ilike(f"%{q}%")))
-    if work_mode: stmt = stmt.where(Job.work_mode.ilike(work_mode))
-    if employment_type: stmt = stmt.where(Job.employment_type == employment_type)
-    if ppo_status: stmt = stmt.where(Job.ppo_status == ppo_status)
-    if stipend_status: stmt = stmt.where(Job.stipend_status == stipend_status)
+    if work_mode:
+        mode = _canonical_filter(work_mode)
+        if mode == "on site": stmt = stmt.where(or_(Job.work_mode.ilike("%onsite%"), Job.work_mode.ilike("%on-site%"), Job.work_mode.ilike("%on site%")))
+        else: stmt = stmt.where(Job.work_mode.ilike(f"%{mode}%"))
+    if employment_type:
+        kind = _canonical_filter(employment_type)
+        stmt = stmt.where(or_(Job.employment_type.ilike(f"%{kind}%"), Job.title.ilike(f"%{employment_type}%")))
+    if ppo_status: stmt = stmt.where(Job.ppo_status.ilike(_canonical_filter(ppo_status)))
+    if stipend_status: stmt = stmt.where(Job.stipend_status.ilike(_canonical_filter(stipend_status)))
     if min_match_score is not None: stmt = stmt.where(JobMatch.score >= min_match_score)
     if min_stipend is not None: stmt = stmt.where(Job.stipend_max >= min_stipend, Job.currency == "INR")
     if max_stipend is not None: stmt = stmt.where(Job.stipend_min <= max_stipend)
@@ -180,7 +224,12 @@ def list_jobs(
     elif sort == "stipend": stmt = stmt.order_by(Job.stipend_max.desc().nullslast(), Job.created_at.desc())
     else: stmt = stmt.order_by(Job.created_at.desc())
     rows = db.execute(stmt.limit(limit)).all()
-    return [{**{c.name: getattr(row[0], c.name) for c in Job.__table__.columns}, "company_name": row[1], "match_score": row[2], "match_explanation": row[3]} for row in rows]
+    output = []
+    for row in rows:
+        job = row[0]
+        sources = sorted(job.sources, key=lambda source: (0 if source.source_name == "Official company careers" else 1 if source.source_name in ("Company / ATS career page", "Greenhouse", "Lever") else 2))
+        output.append({**{c.name: getattr(job, c.name) for c in Job.__table__.columns}, "company_name": row[1], "match_score": row[2], "match_explanation": row[3], "source_name": sources[0].source_name if sources else None})
+    return output
 
 @router.post("/companies/{company_id}/extract")
 def extract_company_jobs(company_id: int, db: Session = Depends(get_db)):

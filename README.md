@@ -6,14 +6,15 @@ An extensible internship, graduate-role and early-career opportunity discovery p
 
 1. **Candidate profile APIs** — create/update profile, manage skills, upload PDF/DOCX/TXT resume and extract text.
 2. **React UI** — overview, job explorer, company workspace, application tracker, discovery monitor and profile pages.
-3. **Company and vacancy discovery** — Tavily search queries derived from profile domains and preferred locations; discovered employers are stored separately from the manual shortlist.
+3. **Company-first vacancy discovery** — every run checks a curated registry of 27 employer career domains (including TCS, Tata Technologies, Tata Elxsi, Tata Motors, Accenture, Infosys, Wipro, Capgemini, Cognizant, HCLTech, Tech Mahindra, LTIMindtree, Persistent Systems, Amazon, Microsoft, Google and others) before broad search. It also searches public ATS hosts such as Workday, SmartRecruiters, Oracle Cloud, SuccessFactors and iCIMS, but attributes ATS results to a target employer only when the employer name/alias appears in the result. LinkedIn, Internshala and other aggregators remain fallback sources.
 4. **Vacancy extraction and verification** — public Greenhouse and Lever board APIs where a board URL can be identified; job-specific evidence checks and verification history. HTTP 200 alone is not treated as proof that a vacancy is active.
 5. **AI-assisted matching** — weighted skills/domain/education/experience/location/internship-PPO scoring. If `OPENAI_API_KEY` is configured, an LLM adds a conservative fit assessment and explanation. Explicit eligibility conflicts cap the score.
-6. **Compensation detection** — classify internships as paid, unpaid, undisclosed or unclear; extract INR stipend ranges, period and supporting text where present. This is evidence-based text extraction, not a guarantee; always inspect the source listing.
+6. **Compensation detection** — classify internships as paid, unpaid, undisclosed or unclear; parse common forms such as `₹15,000/month`, `INR 15k per month`, `Rs. 10,000–20,000` and amounts written next to a stipend label; preserve evidence text. v5 also backfills existing v4 job descriptions on startup. Annual CTC/LPA figures are not treated as monthly stipends. This is evidence-based text extraction, not a guarantee; always inspect the source listing.
 7. **India-first discovery** — search India-based cities and remote roles explicitly open to India-based applicants; worldwide-only remote roles are not targeted.
-8. **Advanced vacancy filters** — keyword, employment type, domain, location, work mode, PPO evidence, hiring status, stipend classification, minimum match score, minimum stipend, verified-active-only and sorting by match/recent/stipend.
+8. **Advanced vacancy filters** — keyword, employment type, domain, location, country, work mode, PPO evidence, hiring status, stipend classification, minimum match score, minimum stipend, verified-active-only and sorting by match/recent/stipend. Country and common filter aliases are normalized (`India`, `IN`, `IND`; `UK`/`United Kingdom`; `onsite`/`on-site`; `AI/ML`/`AI & ML`).
 9. **Application tracker** — manually record job applications, update assessment/interview/selected/rejected status, save a candidate-portal status-check URL and notes. It does not automatically read employer decisions or submit applications.
-10. **Manual company workspace** — create custom company folders, assign shortlisted companies to folders and manually set each company's pipeline status to `discovered`, `shortlisted`, `applied`, `accepted` or `rejected`. These statuses are never inferred or changed by the AI.
+10. **GitHub Actions CI** — `.github/workflows/ci.yml` runs backend compilation/tests and the frontend production build on pushes, pull requests and manual workflow dispatch. It validates pushes; it does not create commits or push code on your behalf.
+11. **Manual company workspace** — create custom company folders, assign shortlisted companies to folders and manually set each company's pipeline status to `discovered`, `shortlisted`, `applied`, `accepted` or `rejected`. These statuses are never inferred or changed by the AI.
 
 Application submission is deliberately not automated. The user reviews the vacancy and applies manually.
 
@@ -25,12 +26,26 @@ This section documents what this version actually calls; it does not imply that 
 |---|---|---|
 | LLM job-fit assessment | **OpenAI Chat Completions API**, model `gpt-4.1-mini` by default (`OPENAI_MODEL` can override it) | Optional assessment of candidate-job fit, matching/missing skills and a short explanation. It contributes 20% of the blended score. |
 | Baseline matching | HireHunt's own deterministic Python weighted-scoring function | Always runs when matching is requested; weights skills 30%, domain 20%, education 20%, experience 10%, location 10%, internship/PPO relevance 10%. Eligibility conflicts cap the score. |
-| Web search / company discovery | **Tavily Search API** (`https://api.tavily.com/search`, advanced search depth) | Finds public career pages and vacancy pages using candidate domains and locations. Requires `TAVILY_API_KEY`. |
+| Web search / company discovery | **Tavily Search API** (`https://api.tavily.com/search`, advanced search depth) | Searches the 27-employer official-domain registry and supported public ATS hosts first, then searches profile domains/locations; aggregator results are fallback. Requires `TAVILY_API_KEY`. |
 | ATS vacancy feeds | **Greenhouse Job Board API** (`boards-api.greenhouse.io`) and **Lever Postings API** (`api.lever.co`) | Reads public job-board postings when a supported board slug is available. No LLM is used for these API calls. |
 | Page extraction and verification | Python `httpx` + BeautifulSoup; Playwright is included as an available dependency for future permitted browser extraction | Extracts vacancy text and checks for job-specific evidence / explicit expiry signals. |
 | Backend / storage | FastAPI, SQLAlchemy, PostgreSQL; Redis is included for background-job infrastructure | API, persistence and supporting services. |
 
-**Important:** `OPENAI_API_KEY` is optional. Without it, matching still runs using the weighted Python scoring function and no OpenAI model is called. With it, the default LLM is `gpt-4.1-mini`, unless `OPENAI_MODEL` is set to another model available to your API account. Tavily is required for live web search; without `TAVILY_API_KEY`, discovery reports `needs_configuration`. Greenhouse and Lever public endpoints are queried directly where a board URL is known.
+**Important:** The official-employer registry is editable in `backend/app/data/company_registry.py`. Add or remove employers there; use their actual company domain and careers URL. The registry does not guarantee that a company has an open internship at the time of a search. `OPENAI_API_KEY` is optional. Without it, matching still runs using the weighted Python scoring function and no OpenAI model is called. With it, the default LLM is `gpt-4.1-mini`, unless `OPENAI_MODEL` is set to another model available to your API account. Tavily is required for live web search; without `TAVILY_API_KEY`, discovery reports `needs_configuration`. Greenhouse and Lever public endpoints are queried directly where a board URL is known.
+
+## GitHub Actions CI
+
+The workflow at `.github/workflows/ci.yml` runs automatically on every branch push and pull request. It checks Python compilation, backend helper/API tests, and the React TypeScript/Vite production build. No API keys or production database secrets are required for the CI checks.
+
+Typical push workflow:
+
+```bash
+git add .
+git commit -m "Upgrade HireHunt to v5"
+git push origin main
+```
+
+Open the repository's **Actions** tab on GitHub to see the run and logs.
 
 ## Requirements
 

@@ -3,10 +3,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.db.base import Base
-from app.db.session import engine
+from app.db.session import engine, SessionLocal
 from sqlalchemy import inspect, text
 from app import models  # noqa: F401 - register model metadata
 from app.api.routes import router
+from app.models import Job
+from app.services.discovery import _stipend_details
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -23,9 +25,22 @@ async def lifespan(app: FastAPI):
         for column, sql_type in additions.items():
             if column not in existing_job_columns:
                 connection.execute(text(f"ALTER TABLE jobs ADD COLUMN {column} {sql_type}"))
+    # Backfill compensation data for jobs already collected by v4.
+    with SessionLocal() as db:
+        for job in db.query(Job).filter(Job.description.is_not(None)).yield_per(200):
+            if job.stipend_status in (None, "undisclosed"):
+                extracted = _stipend_details(job.description or "", job.title or "")
+                if extracted["stipend_status"] in ("paid", "unpaid", "unclear"):
+                    job.stipend_status = extracted["stipend_status"]
+                    for key in ("stipend_min", "stipend_max", "currency", "stipend_period", "stipend_evidence"):
+                        if getattr(job, key) is None and extracted.get(key) is not None:
+                            setattr(job, key, extracted[key])
+            if (job.country or "").strip().lower() in ("in", "ind", "bharat"):
+                job.country = "India"
+        db.commit()
     yield
 
-app = FastAPI(title=settings.app_name, version="0.1.0", debug=settings.debug, lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.5.0", debug=settings.debug, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,

@@ -83,6 +83,7 @@ class JobRead(ORMModel):
     match_score: float | None = None
     match_explanation: str | None = None
     company_name: str | None = None
+    source_name: str | None = None
 
 class AgentRunRead(ORMModel):
     id: int
