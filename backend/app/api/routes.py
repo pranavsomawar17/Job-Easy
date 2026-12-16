@@ -1,13 +1,12 @@
 from pathlib import Path
-from fastapi import Depends
-from sqlalchemy.orm import Session
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
 from sqlalchemy.orm import Session
 from sqlalchemy import select, or_
 from app.db.session import get_db
 from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch, ApplicationTracker
 from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate, ApplicationCreate, ApplicationUpdate, ApplicationRead)
-from app.services.discovery import run_discovery, extract_ats_jobs, verify_job
+from app.services.discovery import run_discovery, extract_ats_jobs, verify_job, re_extract_jobs
 from app.services.matching import match_all
 
 router = APIRouter()
@@ -138,11 +137,23 @@ def list_companies(watched: bool | None = None, folder_id: int | None = None, pi
     if pipeline_status: output = [c for c in output if c["pipeline_status"] == pipeline_status]
     return output
 
+def _is_safe_http_url(url: str) -> bool:
+    parsed = urlparse(url.strip())
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
 @router.post("/companies", response_model=CompanyRead)
 def create_company(payload: CompanyCreate, db: Session = Depends(get_db)):
-    existing = db.scalar(select(Company).where(Company.name.ilike(payload.name)))
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(400, "Company name cannot be empty")
+    if payload.website and not _is_safe_http_url(payload.website):
+        raise HTTPException(400, "Website URL must start with http:// or https://")
+    if payload.careers_url and not _is_safe_http_url(payload.careers_url):
+        raise HTTPException(400, "Careers URL must start with http:// or https://")
+    existing = db.scalar(select(Company).where(Company.name.ilike(name)))
     if existing: raise HTTPException(409, "Company already exists")
-    company = Company(**payload.model_dump(), is_watched=True)
+    company = Company(**{**payload.model_dump(), "name": name}, is_watched=True)
     db.add(company); db.flush()
     db.add(CompanyPipeline(company_id=company.id, status="shortlisted", updated_manually=True))
     db.commit(); db.refresh(company); return _company_payload(db, company)
@@ -181,9 +192,11 @@ def unwatch_company(company_id: int, db: Session = Depends(get_db)):
 def list_jobs(
     status: str | None = None, domain: str | None = None, location: str | None = None, country: str | None = None,
     q: str | None = None, work_mode: str | None = None, employment_type: str | None = None,
-    ppo_status: str | None = None, stipend_status: str | None = None, min_match_score: float | None = Query(default=None, ge=0, le=100),
+    ppo_status: str | None = None, stipend_status: str | None = None, source_tier: str | None = None,
+    min_match_score: float | None = Query(default=None, ge=0, le=100),
     min_stipend: int | None = Query(default=None, ge=0), max_stipend: int | None = Query(default=None, ge=0),
-    verified_only: bool = False, sort: str = Query(default="recent", pattern="^(recent|match|stipend)$"),
+    min_ctc: int | None = Query(default=None, ge=0),
+    verified_only: bool = False, sort: str = Query(default="recent", pattern="^(recent|match|stipend|ctc|relevance)$"),
     limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)
 ):
     stmt = select(Job, Company.name, JobMatch.score, JobMatch.explanation).join(Company, Company.id == Job.company_id).outerjoin(JobMatch, JobMatch.job_id == Job.id)
@@ -216,18 +229,26 @@ def list_jobs(
         stmt = stmt.where(or_(Job.employment_type.ilike(f"%{kind}%"), Job.title.ilike(f"%{employment_type}%")))
     if ppo_status: stmt = stmt.where(Job.ppo_status.ilike(_canonical_filter(ppo_status)))
     if stipend_status: stmt = stmt.where(Job.stipend_status.ilike(_canonical_filter(stipend_status)))
+    if source_tier:
+        if source_tier == "official_only":
+            stmt = stmt.where(Job.source_tier.in_(["official_company", "company_ats"]))
+        else:
+            stmt = stmt.where(Job.source_tier == source_tier)
     if min_match_score is not None: stmt = stmt.where(JobMatch.score >= min_match_score)
     if min_stipend is not None: stmt = stmt.where(Job.stipend_max >= min_stipend, Job.currency == "INR")
     if max_stipend is not None: stmt = stmt.where(Job.stipend_min <= max_stipend)
+    if min_ctc is not None: stmt = stmt.where(Job.ctc_max >= min_ctc, Job.ctc_currency == "INR")
     if verified_only: stmt = stmt.where(Job.last_verified_at.is_not(None), Job.hiring_status == "active")
-    if sort == "match": stmt = stmt.order_by(JobMatch.score.desc().nullslast(), Job.created_at.desc())
-    elif sort == "stipend": stmt = stmt.order_by(Job.stipend_max.desc().nullslast(), Job.created_at.desc())
+    if sort == "match": stmt = stmt.order_by(JobMatch.score.desc().nullslast(), Job.relevance_score.desc().nullslast(), Job.created_at.desc())
+    elif sort == "stipend": stmt = stmt.order_by(Job.stipend_max.desc().nullslast(), Job.ctc_max.desc().nullslast(), Job.created_at.desc())
+    elif sort == "ctc": stmt = stmt.order_by(Job.ctc_max.desc().nullslast(), Job.stipend_max.desc().nullslast(), Job.created_at.desc())
+    elif sort == "relevance": stmt = stmt.order_by(Job.relevance_score.desc().nullslast(), Job.created_at.desc())
     else: stmt = stmt.order_by(Job.created_at.desc())
     rows = db.execute(stmt.limit(limit)).all()
     output = []
     for row in rows:
         job = row[0]
-        sources = sorted(job.sources, key=lambda source: (0 if source.source_name == "Official company careers" else 1 if source.source_name in ("Company / ATS career page", "Greenhouse", "Lever") else 2))
+        sources = sorted(job.sources, key=lambda source: (0 if source.source_name == "Official company careers" else 1 if "ATS" in source.source_name or source.source_name in ("Company / ATS career page", "Greenhouse", "Lever") else 2))
         output.append({**{c.name: getattr(job, c.name) for c in Job.__table__.columns}, "company_name": row[1], "match_score": row[2], "match_explanation": row[3], "source_name": sources[0].source_name if sources else None})
     return output
 
@@ -249,6 +270,12 @@ def verify_all_jobs(limit: int = Query(default=30, ge=1, le=100), db: Session = 
     jobs = db.scalars(select(Job).where(Job.hiring_status != "closed").order_by(Job.created_at.desc()).limit(limit)).all()
     results = [{"job_id": job.id, **verify_job(db, job)} for job in jobs]
     db.commit(); return {"checked": len(results), "results": results}
+
+
+@router.post("/jobs/re-extract")
+def re_extract_existing_jobs(fetch_live: bool = False, limit: int = Query(default=300, ge=1, le=1000), db: Session = Depends(get_db)):
+    updated = re_extract_jobs(db, fetch_live=fetch_live, limit=limit)
+    return {"updated": updated, "message": f"Re-extracted structured fields and compensation for {updated} job(s)."}
 
 @router.get("/applications", response_model=list[ApplicationRead])
 def list_applications(db: Session = Depends(get_db)):
@@ -336,6 +363,8 @@ def discovery_run(
         query=payload.query,
         locations=payload.locations,
         max_results=payload.max_results,
+        include_third_party=payload.include_third_party,
+        max_third_party_ratio=payload.max_third_party_ratio,
     )
 
 @router.get("/matches")
