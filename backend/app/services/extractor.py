@@ -8,8 +8,10 @@ eligibility, PPO status, dates, and authentic company attribution.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+import socket
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -1242,28 +1244,124 @@ def _is_hub_listing_page(url: str, title: str, text: str, ld_count: int) -> bool
     return False
 
 
-def fetch_page_enrichment(url: str, timeout: float = 12.0) -> dict[str, Any]:
-    """Fetch a live job page and extract JSON-LD, clean text, metadata, and status signals."""
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
-    if any(host_matches(host, d) for d in SKIP_HTML_FETCH_DOMAINS):
-        return {"fetched": False, "skipped": True}
+def _is_unsafe_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def _validate_public_http_url(url: str) -> tuple[bool, str]:
+    parsed = urlparse((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return False, "Only public http/https URLs are allowed"
+
+    host = parsed.hostname.strip("[]").lower()
+    if (
+        not host
+        or host in {"localhost", "localhost.localdomain"}
+        or host.endswith((".localhost", ".local", ".internal"))
+    ):
+        return False, "Blocked local or internal hostname"
 
     try:
-        resp = httpx.get(
-            url,
-            follow_redirects=True,
-            timeout=timeout,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-    except Exception as exc:
-        return {"fetched": False, "error": str(exc)[:200]}
+        port = parsed.port
+    except ValueError:
+        return False, "Invalid URL port"
 
+    try:
+        ip_obj = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_unsafe_ip(ip_obj):
+            return False, "Blocked non-public IP address"
+        return True, ""
+
+    try:
+        addr_infos = socket.getaddrinfo(
+            host,
+            port or (443 if scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except OSError:
+        return False, "Could not safely resolve host"
+
+    if not addr_infos:
+        return False, "Could not safely resolve host"
+
+    for _, _, _, _, sockaddr in addr_infos:
+        if not sockaddr:
+            return False, "Could not safely resolve host"
+        ip_str = str(sockaddr[0]).split("%")[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, "Could not safely resolve host"
+        if _is_unsafe_ip(resolved_ip):
+            return False, "Blocked non-public IP address"
+
+    return True, ""
+
+
+def fetch_page_enrichment(url: str, timeout: float = 12.0) -> dict[str, Any]:
+    """Fetch a live job page and extract JSON-LD, clean text, metadata, and status signals."""
+    max_redirects = 5
+    current_url = (url or "").strip()
+    visited: set[str] = set()
+    resp = None
+
+    for _ in range(max_redirects + 1):
+        safe, reason = _validate_public_http_url(current_url)
+        if not safe:
+            return {"fetched": False, "error": reason}
+
+        host = (urlparse(current_url).hostname or "").lower().removeprefix("www.")
+        if any(host_matches(host, d) for d in SKIP_HTML_FETCH_DOMAINS):
+            return {"fetched": False, "skipped": True}
+
+        if current_url in visited:
+            return {"fetched": False, "error": "Redirect loop detected"}
+        visited.add(current_url)
+
+        try:
+            resp = httpx.get(
+                current_url,
+                follow_redirects=False,
+                timeout=timeout,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+        except Exception as exc:
+            return {"fetched": False, "error": str(exc)[:200]}
+
+        if resp.status_code in (301, 302, 303, 307, 308):
+            headers = getattr(resp, "headers", None) or {}
+            location = (headers.get("location") or "").strip()
+            if location:
+                current_url = urljoin(current_url, location)
+                continue
+        break
+    else:
+        return {"fetched": False, "error": "Too many redirects"}
+
+    if resp is None:
+        return {"fetched": False, "error": "No response received"}
+
+    final_url = str(getattr(resp, "url", None) or current_url)
     if resp.status_code >= 400:
-        return {"fetched": True, "http_status": resp.status_code, "closed": resp.status_code in (404, 410), "final_url": str(resp.url)}
+        return {"fetched": True, "http_status": resp.status_code, "closed": resp.status_code in (404, 410), "final_url": final_url}
 
     content_type = (resp.headers.get("content-type") or "").lower()
     if "html" not in content_type and "xml" not in content_type and "json" not in content_type:
@@ -1283,7 +1381,7 @@ def fetch_page_enrichment(url: str, timeout: float = 12.0) -> dict[str, Any]:
     low_body = body_text.lower()
 
     if any(marker in low_body for marker in CLOSED_MARKERS):
-        return {"fetched": True, "http_status": resp.status_code, "closed": True, "final_url": str(resp.url)}
+        return {"fetched": True, "http_status": resp.status_code, "closed": True, "final_url": final_url}
 
     h1 = soup.find("h1")
     h1_text = h1.get_text(" ", strip=True) if h1 else ""
@@ -1294,11 +1392,11 @@ def fetch_page_enrichment(url: str, timeout: float = 12.0) -> dict[str, Any]:
         "fetched": True,
         "http_status": resp.status_code,
         "closed": False,
-        "final_url": str(resp.url),
+        "final_url": final_url,
         "raw_html": html,
         "page_title": h1_text or page_title,
         "body_text": body_text[:12000],
-        "is_hub": _is_hub_listing_page(str(resp.url), page_title or h1_text, body_text, len(ld_postings)),
+        "is_hub": _is_hub_listing_page(final_url, page_title or h1_text, body_text, len(ld_postings)),
     }
 
     if ld:
