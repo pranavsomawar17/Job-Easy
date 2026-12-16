@@ -1,0 +1,554 @@
+import socket
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+from app.db.base import Base
+from app.models import CandidateProfile, CandidateSkill, Company, Job
+from app.services.ats_connectors import detect_ats_from_url
+from app.services.discovery import run_discovery
+from app.services.extractor import (
+    clean_job_title,
+    evaluate_job_relevance,
+    extract_compensation,
+    extract_eligibility,
+    extract_location,
+    extract_skills,
+    fetch_page_enrichment,
+    infer_domain,
+    infer_work_mode,
+    ppo_status,
+    resolve_company_identity,
+)
+from app.services.matching import score_job
+
+
+def test_ctc_lpa_and_dual_compensation_extraction():
+    ctc_only = extract_compensation(
+        "Graduate Software Engineer. Annual CTC: ₹8 - 12 LPA based on interview performance.",
+        "Graduate Engineer",
+    )
+    assert ctc_only["stipend_status"] == "paid"
+    assert ctc_only["stipend_min"] is None
+    assert ctc_only["ctc_min"] == 800000
+    assert ctc_only["ctc_max"] == 1200000
+    assert ctc_only["ctc_currency"] == "INR"
+    assert ctc_only["compensation_type"] == "ctc"
+
+    both = extract_compensation(
+        "6-month internship with stipend of ₹35,000 - 45,000 PM. Full-time conversion PPO CTC: 14 LPA.",
+        "SDE Intern",
+    )
+    assert both["stipend_status"] == "paid"
+    assert both["stipend_min"] == 35000
+    assert both["stipend_max"] == 45000
+    assert both["stipend_period"] == "monthly"
+    assert both["ctc_min"] == 1400000
+    assert both["ctc_max"] == 1400000
+    assert both["compensation_type"] == "both"
+    assert ppo_status("Full-time conversion based on performance") == "indicated"
+
+
+def test_compensation_rejects_batch_years_and_cgpa_false_positives():
+    res = extract_compensation(
+        "Open to 2026 batch and 2027 batch students with 8.0 CGPA. Competitive stipend offered.",
+        "Software Intern",
+    )
+    assert res["stipend_min"] is None
+    assert res["ctc_min"] is None
+    assert res["stipend_status"] == "paid"
+
+    undisclosed = extract_compensation(
+        "Open to 2026 batch and 2027 batch students with 8.0 CGPA. Stipend as per industry standards.",
+        "Software Intern",
+    )
+    assert undisclosed["stipend_min"] is None
+    assert undisclosed["ctc_min"] is None
+    assert undisclosed["stipend_status"] == "undisclosed"
+
+
+def test_skills_location_work_mode_domain_and_eligibility():
+    desc = (
+        "Looking for Backend Intern in Bangalore / Remote (Hybrid). "
+        "Required: Python, C++, C#, FastAPI, PostgreSQL, Node.js, CI/CD, Docker. "
+        "Eligibility: B.Tech 2026 or 2027 batch, minimum CGPA 7.5, 0-1 years experience. Duration: 6 months."
+    )
+    skills = extract_skills(desc, "Backend Developer Intern")
+    for expected in ("Python", "C++", "C#", "FastAPI", "PostgreSQL", "Node.js", "CI/CD", "Docker"):
+        assert expected in skills, f"Missing {expected} from {skills}"
+
+    loc, country = extract_location(None, "Backend Intern", desc)
+    assert "Bengaluru" in loc
+    assert country == "India"
+    assert infer_work_mode(loc, "Backend Intern", desc) == "hybrid"
+    assert infer_domain("Backend Developer Intern", desc, skills) == "Backend Development"
+
+    elig = extract_eligibility("Backend Intern", desc, "internship")
+    assert elig["min_cgpa"] == 7.5
+    assert elig["graduation_year_min"] == 2026
+    assert elig["graduation_year_max"] == 2027
+    assert "B.Tech" in elig["degrees"]
+
+
+def test_company_identity_never_uses_aggregator_or_co_tld():
+    name1, _, _, _ = resolve_company_identity(
+        "https://internshala.com/internship/detail/backend-intern-at-cred",
+        "Backend Engineering Intern at CRED | Internshala",
+        "CRED is hiring interns in Bengaluru.",
+    )
+    assert name1 == "CRED"
+
+    name2, _, _, _ = resolve_company_identity(
+        "https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/Bengaluru/SWE-Intern_JR123",
+        "Software Engineering Intern",
+        "NVIDIA India",
+    )
+    assert name2 == "NVIDIA"
+
+    name3, _, _, _ = resolve_company_identity(
+        "https://careers.acmecorp.co.in/jobs/123",
+        "Python Intern",
+        "Pune, India",
+    )
+    assert name3 == "Acmecorp"
+    assert clean_job_title("Backend Intern - Razorpay | LinkedIn", "Razorpay") == "Backend Intern"
+
+
+def test_ats_url_detection_supports_all_major_platforms():
+    assert detect_ats_from_url("https://job-boards.greenhouse.io/razorpaysoftwareprivatelimited/jobs/123") == {
+        "provider": "greenhouse",
+        "board": "razorpaysoftwareprivatelimited",
+    }
+    assert detect_ats_from_url("https://jobs.lever.co/meesho/abc-123") == {"provider": "lever", "board": "meesho"}
+    assert detect_ats_from_url("https://jobs.ashbyhq.com/commure/xyz") == {"provider": "ashby", "board": "commure"}
+    assert detect_ats_from_url("https://jobs.smartrecruiters.com/Freshworks/12345") == {
+        "provider": "smartrecruiters",
+        "board": "Freshworks",
+    }
+    assert detect_ats_from_url("https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/123")["provider"] == "workday"
+
+
+def test_relevance_rejects_blogs_senior_and_foreign_roles():
+    ok_blog, _, _ = evaluate_job_relevance(
+        "Top 10 Software Internships in India",
+        "Here are tips on how to get an internship in Pune India.",
+        "https://medium.com/blog/top-10-internships",
+        "Pune, India",
+        "Software Engineering",
+        "internship",
+        {},
+        "third_party",
+    )
+    assert not ok_blog
+
+    ok_senior, _, _ = evaluate_job_relevance(
+        "Senior Staff Backend Engineer",
+        "Requires 6+ years of experience building distributed systems in Bengaluru, India.",
+        "https://company.com/careers/staff-eng",
+        "Bengaluru, India",
+        "Backend Development",
+        "full_time",
+        {"min_experience_years": 6},
+        "official_company",
+        profile_grad_year=2027,
+    )
+    assert not ok_senior
+
+    ok_valid, rel, _ = evaluate_job_relevance(
+        "Software Engineering Intern",
+        "Build Python FastAPI services in Bengaluru, India. Stipend ₹30,000/month.",
+        "https://razorpay.com/jobs/123",
+        "Bengaluru, India",
+        "Backend Development",
+        "internship",
+        {"min_experience_years": 0},
+        "official_company",
+        profile_domains=["Backend Development"],
+        profile_skills=["Python", "FastAPI"],
+        profile_grad_year=2027,
+    )
+    assert ok_valid and rel >= 75.0
+
+
+def test_matching_uses_resume_aliases_and_rejects_domain_false_positives():
+    profile = CandidateProfile(
+        full_name="Test",
+        degree="B.Tech CS",
+        graduation_year=2027,
+        cgpa=8.5,
+        preferred_locations=["Bengaluru", "Remote India"],
+        preferred_domains=["Software Engineering", "AI / ML"],
+        work_modes=["remote", "hybrid"],
+        resume_text="Built FastAPI microservices with PostgreSQL, React.js, Docker, and Machine Learning models.",
+    )
+    good_job = Job(
+        company_id=1,
+        title="Backend & ML Intern",
+        normalized_title="backend ml intern",
+        description="Work with Python, FastAPI, Postgres, ReactJS, and ML.",
+        domain="AI / ML",
+        location="Bangalore, India",
+        country="India",
+        work_mode="hybrid",
+        employment_type="internship",
+        experience_level="internship",
+        required_skills=["Python", "FastAPI", "PostgreSQL", "React", "Machine Learning"],
+        eligibility={"min_cgpa": 7.0, "graduation_year_min": 2026, "graduation_year_max": 2027},
+        ppo_status="indicated",
+        source_tier="official_company",
+    )
+    score, breakdown, _ = score_job(profile, ["Python"], good_job, use_llm=False)
+    assert breakdown["skills"] >= 95.0
+    assert breakdown["location"] == 100.0
+    assert score >= 85.0
+
+    # Civil Engineering must NOT match Software Engineering domain 100%
+    civil_job = Job(
+        company_id=2,
+        title="Civil Engineering Site Intern",
+        normalized_title="civil engineering site intern",
+        description="Site supervision in Pune, India. 5+ years preferred.",
+        domain="Civil Engineering",
+        location="Pune, India",
+        country="India",
+        employment_type="internship",
+        experience_level="senior (4+ years)",
+        required_skills=["AutoCAD"],
+        eligibility={"min_experience_years": 5},
+        ppo_status="unknown",
+        source_tier="third_party",
+    )
+    bad_score, bad_bd, _ = score_job(profile, ["Python"], civil_job, use_llm=False)
+    assert bad_bd["domain"] < 60.0
+    assert bad_score <= 39.0
+
+
+def test_discovery_prioritizes_official_and_ats_with_bounded_third_party():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+
+    fake_ats_jobs = [
+        {
+            "url": f"https://job-boards.greenhouse.io/razorpaysoftwareprivatelimited/jobs/{100 + i}",
+            "title": f"Backend Intern {i}",
+            "content": f"Join Razorpay in Bengaluru, India. Python FastAPI SQL. Stipend ₹40,000 per month.",
+            "location": "Bengaluru, India",
+            "source_name": "Greenhouse ATS",
+        }
+        for i in range(6)
+    ]
+
+    def fake_tavily(query, max_results, include_domains=None, exclude_domains=None, days=90):
+        if include_domains and "wellfound.com" in include_domains:
+            return [
+                {
+                    "url": f"https://internshala.com/internship/detail/sde-intern-{i}",
+                    "title": f"SDE Intern {i} at Startup{i} | Internshala",
+                    "content": "Startup hiring software engineering intern in Pune, India. Stipend ₹15,000/month.",
+                }
+                for i in range(8)
+            ]
+        if exclude_domains:
+            return [
+                {
+                    "url": f"https://careers.zoho.com/jobs/software-intern-{i}",
+                    "title": f"Software Developer Intern {i}",
+                    "content": "Zoho Chennai, India. Java Python SQL. CTC: 8 LPA after internship.",
+                }
+                for i in range(4)
+            ]
+        return []
+
+    with Session(engine) as db:
+        with (
+            patch("app.services.discovery.settings.tavily_api_key", "test-key"),
+            patch("app.services.discovery.harvest_all_ats_boards", return_value=fake_ats_jobs),
+            patch("app.services.discovery._search_tavily", side_effect=fake_tavily),
+            patch("app.services.extractor.fetch_page_enrichment", return_value={"fetched": False, "skipped": True}),
+        ):
+            res = run_discovery(db, query=None, locations=None, max_results=20, include_third_party=True, max_third_party_ratio=0.25)
+            assert res["status"] == "completed"
+            saved_jobs = list(db.scalars(select(Job)).all())
+            official_or_ats = sum(1 for j in saved_jobs if j.source_tier in ("official_company", "company_ats"))
+            third_party = sum(1 for j in saved_jobs if j.source_tier == "third_party")
+            assert official_or_ats == 10
+            assert 1 <= third_party <= 4
+            assert third_party < official_or_ats
+            # Verify CTC was parsed on Zoho jobs
+            zoho_jobs = [j for j in saved_jobs if "zoho" in (j.application_url or "")]
+            assert zoho_jobs and zoho_jobs[0].ctc_min == 800000
+
+
+def test_json_ld_parsing_and_career_hub_link_extraction():
+    from app.services.extractor import extract_full_job_record, extract_job_links_from_hub
+
+    hub_html = """
+    <html><head><title>Careers at ExampleTech</title></head><body>
+      <a href="/jobs/software-engineer-intern-bengaluru">Software Engineer Intern - Bengaluru</a>
+      <a href="/blog/life-at-exampletech">Life at ExampleTech</a>
+      <a href="https://boards.greenhouse.io/exampletech/jobs/999">Backend Intern (India)</a>
+      <a href="https://linkedin.com/jobs/view/123">LinkedIn</a>
+    </body></html>
+    """
+    links = extract_job_links_from_hub("https://exampletech.com/careers", hub_html)
+    assert "https://exampletech.com/jobs/software-engineer-intern-bengaluru" in links
+    assert "https://boards.greenhouse.io/exampletech/jobs/999" in links
+    assert all("linkedin.com" not in l and "/blog/" not in l for l in links)
+
+    class FakeResp:
+        status_code = 200
+        url = "https://careers.exampletech.com/jobs/swe-intern"
+        headers = {"content-type": "text/html"}
+        text = """
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org/",
+          "@type": "JobPosting",
+          "title": "Software Engineering Intern",
+          "description": "<p>Join our Bengaluru team. Python, FastAPI, Docker. Paid internship.</p>",
+          "datePosted": "2026-11-20",
+          "employmentType": "INTERN",
+          "jobLocationType": "TELECOMMUTE",
+          "hiringOrganization": {"@type": "Organization", "name": "ExampleTech"},
+          "jobLocation": {"@type": "Place", "address": {"@type": "PostalAddress", "addressLocality": "Bengaluru", "addressCountry": "IN"}},
+          "baseSalary": {"@type": "MonetaryAmount", "currency": "INR", "value": {"@type": "QuantitativeValue", "minValue": 30000, "maxValue": 40000, "unitText": "MONTH"}}
+        }
+        </script></head><body><main><h1>Software Engineering Intern</h1></main></body></html>
+        """
+
+    with (
+        patch(
+            "app.services.extractor.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ),
+        patch("app.services.extractor.httpx.get", return_value=FakeResp()),
+    ):
+        rec = extract_full_job_record(
+            url="https://careers.exampletech.com/jobs/swe-intern",
+            raw_title="Careers",
+            raw_content="short snippet",
+            enrich_live=True,
+        )
+    assert rec["company_name"] == "ExampleTech"
+    assert rec["stipend_min"] == 30000
+    assert rec["stipend_max"] == 40000
+    assert rec["work_mode"] == "remote"
+    assert rec["source_tier"] == "official_company"
+    assert rec["verified_live"] is True
+    assert "Python" in rec["required_skills"] and "FastAPI" in rec["required_skills"]
+
+
+def test_api_routes_source_tier_ctc_filter_and_re_extract():
+    from fastapi.testclient import TestClient
+    from app.db.session import SessionLocal
+    from app.main import app
+
+    with TestClient(app) as client:
+        db = SessionLocal()
+        try:
+            comp = Company(name="RouteTestCorp", website="https://routetest.in", careers_url="https://routetest.in/careers")
+            db.add(comp)
+            db.flush()
+            j1 = Job(
+                company_id=comp.id,
+                title="Graduate SDE",
+                normalized_title="graduate sde route test",
+                description="Full time role in Pune, India. Annual CTC: 10 LPA. Skills: Python, PostgreSQL.",
+                location="Pune, India",
+                country="India",
+                employment_type="graduate",
+                hiring_status="active",
+                ppo_status="unknown",
+                stipend_status="undisclosed",
+                source_tier="official_company",
+            )
+            j2 = Job(
+                company_id=comp.id,
+                title="Web Intern",
+                normalized_title="web intern route test",
+                description="Bengaluru, India. Stipend ₹15,000/month.",
+                location="Bengaluru, India",
+                country="India",
+                employment_type="internship",
+                hiring_status="active",
+                ppo_status="unknown",
+                stipend_status="paid",
+                stipend_min=15000,
+                stipend_max=15000,
+                currency="INR",
+                source_tier="third_party",
+            )
+            db.add_all([j1, j2])
+            db.commit()
+        finally:
+            db.close()
+
+        re_res = client.post("/api/v1/jobs/re-extract?fetch_live=false")
+        assert re_res.status_code == 200
+        assert re_res.json()["updated"] >= 1
+
+        ctc_jobs = client.get("/api/v1/jobs?source_tier=official_only&min_ctc=800000&sort=ctc").json()
+        assert any(j["title"] == "Graduate SDE" and j["ctc_min"] == 1000000 for j in ctc_jobs)
+        assert all(j["source_tier"] in ("official_company", "company_ats") for j in ctc_jobs)
+
+
+def test_live_edge_cases_foreign_boilerplate_billion_and_unknown_aggregators():
+    from app.services.extractor import classify_source_tier, india_relevant
+
+    # Foreign cities in title or explicit location must be rejected even if footer mentions Bengaluru
+    assert not india_relevant(
+        "In-Office",
+        "We have global offices in Austin, Bengaluru, London, and San Francisco.",
+        "Software Engineer Intern (2027) - Austin, TX",
+    )
+    assert not india_relevant(
+        "Sunnyvale",
+        "Join Applied Intuition in Sunnyvale, CA. Partners include AWS.",
+        "Forward Deployed Engineer - New Grad",
+    )
+    assert not india_relevant("YE; IQ; SA", "Remote opportunity", "AI/ML Intern")
+
+    # Billion-dollar press releases must NEVER turn into $9/month stipends
+    ey_comp = extract_compensation("PE/VC investments reach US$8.7 billion October 2026, highest monthly level.", "Programs")
+    assert ey_comp["stipend_min"] is None
+
+    # Unknown 3rd-party sites posting another company's job must NEVER classify as official_company
+    assert classify_source_tier("https://randomjobsblog.example/juspay-sde", company_name="JUSPAY") == "third_party"
+    assert classify_source_tier("https://careers.juspay.in/jobs/sde", company_name="JUSPAY") == "official_company"
+
+    # US state "IN" (Indiana) in "(USA) IN INDIANAPOLIS" must NEVER match India
+    assert not india_relevant("(USA) IN INDIANAPOLIS 03529 WM SUPERCENTER", "Walmart Supercenter", "Pharmacy Pre-Grad Intern")
+
+    # Non-tech Payroll / HR / Pharmacy roles must be rejected for CS/software profiles
+    ok_payroll, _, _ = evaluate_job_relevance(
+        "Payroll Industrial Trainee",
+        "Payroll accounting in Bengaluru, India.",
+        "https://www.rubrik.com/company/careers/departments/job.8305308",
+        "Bengaluru, India",
+        "Software Engineering",
+        "internship",
+        {},
+        "official_company",
+    )
+    assert not ok_payroll
+
+    # Huge 64-bit / phone-like numbers must never overflow PostgreSQL 32-bit INTEGER
+    huge_comp = extract_compensation(
+        "Call +91 9876543210. Stipend: ₹9876543210 per month. Annual salary $9,999,999,999 per year.",
+        "Software Intern",
+    )
+    assert huge_comp["stipend_min"] is None
+    assert huge_comp["ctc_min"] is None
+
+
+def test_ppo_status_word_boundaries():
+    for false_text in (
+        "Great learning opportunity with dedicated mentors.",
+        "Customer support and opposite shift availability.",
+        "We suppose candidates enjoy building distributed systems.",
+    ):
+        assert ppo_status(false_text) == "unknown", false_text
+
+    for indicated_text in (
+        "Internship with PPO based on performance.",
+        "Pre-Placement Offer (PPO) available.",
+        "PPO opportunity for top interns.",
+        "Potential pre-placement offer upon completion.",
+        "Eligible for return offer after summer.",
+        "High performers get FTE conversion.",
+    ):
+        assert ppo_status(indicated_text) == "indicated", indicated_text
+
+    assert ppo_status("PPO guaranteed upon successful internship completion.") == "confirmed"
+
+
+def test_fetch_page_enrichment_blocks_ssrf_and_unsafe_redirects():
+    blocked_urls = (
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        "http://127.0.0.1:8000/api/v1/health",
+        "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/",
+        "http://192.168.1.1/",
+        "http://localhost/admin",
+    )
+    for bad_url in blocked_urls:
+        with patch("app.services.extractor.httpx.get") as mock_get:
+            res = fetch_page_enrichment(bad_url)
+            assert res["fetched"] is False, bad_url
+            assert not mock_get.called, f"httpx.get called for {bad_url}"
+
+    for bad_ip in ("127.0.0.1", "169.254.169.254"):
+        with (
+            patch(
+                "app.services.extractor.socket.getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 443))],
+            ),
+            patch("app.services.extractor.httpx.get") as mock_get,
+        ):
+            res = fetch_page_enrichment("https://rebind.example/jobs/intern")
+            assert res["fetched"] is False
+            assert not mock_get.called
+
+    with (
+        patch("app.services.extractor.socket.getaddrinfo", side_effect=socket.gaierror("DNS failed")),
+        patch("app.services.extractor.httpx.get") as mock_get,
+    ):
+        res = fetch_page_enrichment("https://unresolvable.example/jobs/intern")
+        assert res["fetched"] is False
+        assert not mock_get.called
+
+    class RedirectToMetaResp:
+        status_code = 302
+        url = "https://public.example/start"
+        headers = {"location": "http://169.254.169.254/latest/meta-data/"}
+        text = ""
+
+    with (
+        patch(
+            "app.services.extractor.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ),
+        patch("app.services.extractor.httpx.get", return_value=RedirectToMetaResp()) as mock_get,
+    ):
+        res = fetch_page_enrichment("https://public.example/start")
+        assert res["fetched"] is False
+        assert mock_get.call_count == 1
+
+    class RedirectToPublicResp:
+        status_code = 302
+        url = "https://public.example/start"
+        headers = {"location": "https://careers.public.example/jobs/intern"}
+        text = ""
+
+    class PublicTargetResp:
+        status_code = 200
+        url = "https://careers.public.example/jobs/intern"
+        headers = {"content-type": "text/html"}
+        text = "<html><head><title>SWE Intern</title></head><body><main><h1>Software Engineering Intern</h1><p>Bengaluru, India</p></main></body></html>"
+
+    with (
+        patch(
+            "app.services.extractor.socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ),
+        patch(
+            "app.services.extractor.httpx.get",
+            side_effect=[RedirectToPublicResp(), PublicTargetResp()],
+        ) as mock_get,
+    ):
+        res = fetch_page_enrichment("https://public.example/start")
+        assert res["fetched"] is True
+        assert res["http_status"] == 200
+        assert res["final_url"] == "https://careers.public.example/jobs/intern"
+        assert res["page_title"] == "Software Engineering Intern"
+        assert mock_get.call_count == 2
+        assert mock_get.call_args_list[1].args[0] == "https://careers.public.example/jobs/intern"
