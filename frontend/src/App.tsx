@@ -210,25 +210,6 @@ export const isIndiaOpportunity = (j: Pick<Job, 'location' | 'description' | 'co
 
 export const isRunActiveStatus = (status?: string | null): boolean => status === 'queued' || status === 'running';
 
-const getCurrentWeekStrip = () => {
-  const now = new Date();
-  const monthLabel = now.toLocaleString('en-US', { month: 'long', year: 'numeric' });
-  const dayIndex = (now.getDay() + 6) % 7; // Mon=0 .. Sun=6
-  const monday = new Date(now);
-  monday.setDate(now.getDate() - dayIndex);
-  const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const days = labels.map((label, idx) => {
-    const d = new Date(monday);
-    d.setDate(monday.getDate() + idx);
-    return {
-      label,
-      date: d.getDate(),
-      isToday: idx === dayIndex,
-    };
-  });
-  return { monthLabel, days };
-};
-
 export default function App() {
   const [profileDraft, setProfileDraft] = useState<Omit<Profile, 'id'>>({
     full_name: '',
@@ -599,8 +580,6 @@ export default function App() {
     [runs]
   );
 
-  const weekStrip = useMemo(() => getCurrentWeekStrip(), []);
-
   const visibleCompanies = useMemo(
     () =>
       companies
@@ -754,9 +733,12 @@ export default function App() {
         <div className="job-meta">
           {badge && <span className={`source-tier ${badge.cls}`}>{badge.label}</span>}
           <span>{j.employment_type.replace('_', ' ')}</span>
-          {j.experience_level && <span>{j.experience_level}</span>}
+          {j.experience_level &&
+            j.experience_level.toLowerCase() !== j.employment_type.toLowerCase() && (
+              <span>{j.experience_level}</span>
+            )}
           {j.duration && <span>{j.duration}</span>}
-          <span className={`status ${j.hiring_status}`}>{j.hiring_status}</span>
+          <span className={`status ${j.hiring_status}`}>{j.hiring_status.replace(/_/g, ' ')}</span>
           <span>PPO: {j.ppo_status}</span>
           {sLabel && <span className={`stipend-pill ${j.stipend_status || 'undisclosed'}`}>{sLabel}</span>}
           {cLabel && <span className="stipend-pill ctc">{cLabel}</span>}
@@ -999,53 +981,6 @@ export default function App() {
                       </div>
                     </div>
                   </section>
-
-                  <section className="bento-card">
-                    <div className="bento-head">
-                      <div>
-                        <h2 className="bento-title">Source mix</h2>
-                        <p className="bento-subtitle">By discovery tier</p>
-                      </div>
-                    </div>
-                    <div className="bar-columns">
-                      <div className="bar-col">
-                        <span className="bar-val">{overviewStats.officialSite}</span>
-                        <div className="bar-track">
-                          <div
-                            className="bar-fill official"
-                            style={{
-                              height: `${Math.max(14, Math.round((overviewStats.officialSite / overviewStats.maxSource) * 100))}%`,
-                            }}
-                          />
-                        </div>
-                        <span className="bar-lbl">Official</span>
-                      </div>
-                      <div className="bar-col">
-                        <span className="bar-val">{overviewStats.atsBoard}</span>
-                        <div className="bar-track">
-                          <div
-                            className="bar-fill ats"
-                            style={{
-                              height: `${Math.max(14, Math.round((overviewStats.atsBoard / overviewStats.maxSource) * 100))}%`,
-                            }}
-                          />
-                        </div>
-                        <span className="bar-lbl">ATS</span>
-                      </div>
-                      <div className="bar-col">
-                        <span className="bar-val">{overviewStats.thirdParty}</span>
-                        <div className="bar-track">
-                          <div
-                            className="bar-fill third"
-                            style={{
-                              height: `${Math.max(14, Math.round((overviewStats.thirdParty / overviewStats.maxSource) * 100))}%`,
-                            }}
-                          />
-                        </div>
-                        <span className="bar-lbl">3rd Party</span>
-                      </div>
-                    </div>
-                  </section>
                 </div>
 
                 <div>
@@ -1082,31 +1017,58 @@ export default function App() {
               </div>
 
               <aside className="overview-rail">
-                <section className="rail-card">
+                <section className="rail-card source-mix-rail">
                   <div className="calendar-head">
-                    <h2>{weekStrip.monthLabel}</h2>
-                    <span className="calendar-badge">Today</span>
+                    <div>
+                      <h2>Source mix</h2>
+                      <p className="bento-subtitle">By discovery tier</p>
+                    </div>
+                    <span className="calendar-badge">{jobs.length} roles</span>
                   </div>
-                  <div className="week-strip">
-                    {weekStrip.days.map((d) => (
-                      <div key={d.label} className={`day-pill ${d.isToday ? 'today' : ''}`}>
-                        <span>{d.label}</span>
-                        <b>{d.date}</b>
+                  <div className="bar-columns compact-bars">
+                    <div className="bar-col">
+                      <span className="bar-val">{overviewStats.officialSite}</span>
+                      <div className="bar-track">
+                        <div
+                          className="bar-fill official"
+                          style={{
+                            height: `${Math.max(16, Math.round((overviewStats.officialSite / overviewStats.maxSource) * 100))}%`,
+                          }}
+                        />
                       </div>
-                    ))}
+                      <span className="bar-lbl">Official</span>
+                    </div>
+                    <div className="bar-col">
+                      <span className="bar-val">{overviewStats.atsBoard}</span>
+                      <div className="bar-track">
+                        <div
+                          className="bar-fill ats"
+                          style={{
+                            height: `${Math.max(16, Math.round((overviewStats.atsBoard / overviewStats.maxSource) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="bar-lbl">ATS</span>
+                    </div>
+                    <div className="bar-col">
+                      <span className="bar-val">{overviewStats.thirdParty}</span>
+                      <div className="bar-track">
+                        <div
+                          className="bar-fill third"
+                          style={{
+                            height: `${Math.max(16, Math.round((overviewStats.thirdParty / overviewStats.maxSource) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="bar-lbl">3rd Party</span>
+                    </div>
                   </div>
                   <div className="quick-actions-grid">
                     <button className="quick-action-btn" onClick={verify} disabled={busy}>
-                      <CheckCircle2 size={14} /> Verify active
+                      <CheckCircle2 size={13} /> Verify active
                     </button>
                     <button className="quick-action-btn" onClick={runMatch} disabled={busy}>
-                      <Target size={14} /> Recalculate match
-                    </button>
-                    <button className="quick-action-btn" onClick={() => setPage('Discover jobs')}>
-                      <BriefcaseBusiness size={14} /> Browse roles
-                    </button>
-                    <button className="quick-action-btn" onClick={() => setPage('Companies')}>
-                      <Building2 size={14} /> Manage companies
+                      <Target size={13} /> Recalculate match
                     </button>
                   </div>
                 </section>
@@ -1162,7 +1124,7 @@ export default function App() {
                           <b>{r.agent_name.replaceAll('_', ' ')}</b>
                           <small>{r.created_at ? new Date(r.created_at).toLocaleString() : 'Recent execution'}</small>
                         </div>
-                        <span className={`status ${r.status}`}>{r.status}</span>
+                        <span className={`status ${r.status}`}>{String(r.status || '').replace(/_/g, ' ')}</span>
                       </div>
                     ))}
                     {!visibleRailRuns.length && <p className="muted">No discovery runs in this tab yet.</p>}
@@ -1299,7 +1261,7 @@ export default function App() {
                     Minimum match %
                     <input type="number" min="0" max="100" value={minScore} onChange={(e) => setMinScore(e.target.value)} placeholder="e.g. 65" />
                   </label>
-                  <label>
+                  <label className="filter-span-2">
                     Sort by
                     <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
                       <option value="match">Best match</option>

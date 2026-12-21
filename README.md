@@ -8,6 +8,16 @@ HireHunt AI prioritizes official company career sites and public ATS job boards 
 
 ---
 
+## Screenshots
+
+### Overview Dashboard
+![HireHunt AI Overview Dashboard](docs/screenshots/overview.png)
+
+### Discover Jobs
+![HireHunt AI Discover Jobs](docs/screenshots/discover-jobs.png)
+
+---
+
 ## Key Capabilities
 
 - **Company-First & Direct ATS Discovery**
