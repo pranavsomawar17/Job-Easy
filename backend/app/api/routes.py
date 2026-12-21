@@ -7,7 +7,7 @@ from sqlalchemy import select, or_
 from app.db.session import SessionLocal, get_db
 from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch, ApplicationTracker
 from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate, ApplicationCreate, ApplicationUpdate, ApplicationRead)
-from app.services.discovery import run_discovery, extract_ats_jobs, verify_job, re_extract_jobs
+from app.services.discovery import cleanup_stale_jobs, run_discovery, extract_ats_jobs, verify_job, re_extract_jobs
 from app.services.matching import match_all
 
 router = APIRouter()
@@ -197,11 +197,15 @@ def list_jobs(
     min_match_score: float | None = Query(default=None, ge=0, le=100),
     min_stipend: int | None = Query(default=None, ge=0), max_stipend: int | None = Query(default=None, ge=0),
     min_ctc: int | None = Query(default=None, ge=0),
-    verified_only: bool = False, sort: str = Query(default="recent", pattern="^(recent|match|stipend|ctc|relevance)$"),
+    verified_only: bool = False, include_closed: bool = False,
+    sort: str = Query(default="recent", pattern="^(recent|match|stipend|ctc|relevance)$"),
     limit: int = Query(default=200, ge=1, le=500), db: Session = Depends(get_db)
 ):
     stmt = select(Job, Company.name, JobMatch.score, JobMatch.explanation).join(Company, Company.id == Job.company_id).outerjoin(JobMatch, JobMatch.job_id == Job.id)
-    if status: stmt = stmt.where(Job.hiring_status == _canonical_filter(status))
+    if status:
+        stmt = stmt.where(Job.hiring_status == _canonical_filter(status))
+    elif not include_closed:
+        stmt = stmt.where(Job.hiring_status != "closed")
     if domain:
         canonical_domain = _canonical_filter(domain)
         if canonical_domain == "artificial intelligence machine learning":
@@ -277,6 +281,15 @@ def verify_all_jobs(limit: int = Query(default=30, ge=1, le=100), db: Session = 
 def re_extract_existing_jobs(fetch_live: bool = False, limit: int = Query(default=300, ge=1, le=1000), db: Session = Depends(get_db)):
     updated = re_extract_jobs(db, fetch_live=fetch_live, limit=limit)
     return {"updated": updated, "message": f"Re-extracted structured fields and compensation for {updated} job(s)."}
+
+
+@router.post("/jobs/cleanup")
+def cleanup_old_jobs(
+    max_age_days: int = Query(default=45, ge=7, le=180),
+    unverified_age_days: int = Query(default=21, ge=3, le=90),
+    db: Session = Depends(get_db),
+):
+    return cleanup_stale_jobs(db, max_age_days=max_age_days, unverified_age_days=unverified_age_days)
 
 @router.get("/applications", response_model=list[ApplicationRead])
 def list_applications(db: Session = Depends(get_db)):

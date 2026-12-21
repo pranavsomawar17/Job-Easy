@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, object_session
 
 from app.core.config import settings
@@ -23,15 +23,20 @@ from app.data.company_registry import (
 )
 from app.models import (
     AgentRun,
+    Application,
+    ApplicationTracker,
     CandidateProfile,
     CandidateSkill,
     Company,
     CompanyPipeline,
     CompanySource,
     Job,
+    JobMatch,
     JobSource,
     JobVerification,
+    Notification,
 )
+from app.services.matching import match_all
 from app.services.ats_connectors import (
     detect_ats_from_url,
     fetch_ats_board_jobs,
@@ -80,7 +85,7 @@ def _search_tavily(
     max_results: int,
     include_domains: list[str] | None = None,
     exclude_domains: list[str] | None = None,
-    days: int | None = 90,
+    days: int | None = 45,
 ) -> list[dict[str, Any]]:
     if not settings.tavily_api_key:
         return []
@@ -205,12 +210,21 @@ def _persist_extracted_job(
         source_tier=record["source_tier"],
     )
 
-    # Deduplicate by (company_id, normalized_title) OR application_url
-    job = db.scalar(
-        select(Job).where(Job.company_id == company.id, Job.normalized_title == normalized)
-    )
+    # Deduplicate by (company_id, normalized_title, location), fallback to (company_id, normalized_title) or URL
+    rec_location = str(record.get("location") or "Not specified")[:255]
+    job = db.scalars(
+        select(Job).where(
+            Job.company_id == company.id,
+            Job.normalized_title == normalized,
+            Job.location == rec_location,
+        )
+    ).first()
     if not job:
-        job = db.scalar(select(Job).where(Job.application_url == url))
+        job = db.scalars(
+            select(Job).where(Job.company_id == company.id, Job.normalized_title == normalized)
+        ).first()
+    if not job:
+        job = db.scalars(select(Job).where(Job.application_url == url)).first()
 
     # Do not overwrite an existing official/ATS job with a 3rd-party duplicate
     if job and job.source_tier in {"official_company", "company_ats"} and record["source_tier"] == "third_party":
@@ -455,19 +469,22 @@ def _build_search_plan(
                 if h and not is_aggregator_host(h) and h not in company_domains:
                     company_domains.append(h)
     for entry in TARGET_COMPANIES:
+        if entry.get("ats"):
+            continue
         d = entry["domain"].lower()
         if d not in company_domains:
             company_domains.append(d)
 
     role_clause = f"({query})" if query else '(intern OR internship OR "graduate engineer" OR trainee OR fresher OR "entry level")'
     batch_size = 9
-    for idx in range(0, min(len(company_domains), 36), batch_size):
+    for idx in range(0, min(len(company_domains), 45), batch_size):
         batch = company_domains[idx:idx + batch_size]
         tasks.append({
             "query": f"{role_clause} (careers OR jobs OR apply) {india_loc_str}",
             "include_domains": batch,
             "max_results": 8,
             "kind": "official",
+            "days": 45,
         })
 
     # 3. Broad Official Career-Site Web Search (explicitly EXCLUDING all aggregators & noise!)
@@ -478,14 +495,16 @@ def _build_search_plan(
             "exclude_domains": excluded,
             "max_results": 10,
             "kind": "official",
+            "days": 30,
         })
     else:
         for domain in domains[:3]:
             tasks.append({
-                "query": f'"{domain}" (internship OR "graduate engineer" OR fresher OR "entry level") (careers OR jobs OR apply) India',
+                "query": f'"{domain}" (internship OR "graduate engineer" OR fresher OR "entry level") (apply OR responsibilities OR qualifications) India',
                 "exclude_domains": excluded,
                 "max_results": 8,
                 "kind": "official",
+                "days": 30,
             })
 
     # 4. Controlled 3rd-Party Fallback (bounded share later)
@@ -496,9 +515,173 @@ def _build_search_plan(
             "include_domains": FALLBACK_THIRD_PARTY_DOMAINS,
             "max_results": 8,
             "kind": "third_party",
+            "days": 30,
         })
 
     return tasks
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def cleanup_stale_jobs(
+    db: Session,
+    max_age_days: int = 45,
+    remove_closed: bool = True,
+    unverified_age_days: int = 21,
+) -> dict[str, Any]:
+    """Remove closed, expired, stale, duplicate, or low-quality untracked jobs so the feed stays fresh."""
+    now = datetime.now(timezone.utc)
+    protected_ids: set[int] = set(
+        x for x in db.scalars(select(ApplicationTracker.job_id).where(ApplicationTracker.job_id.is_not(None))).all() if x is not None
+    )
+    protected_ids.update(
+        x for x in db.scalars(select(Application.job_id).where(Application.job_id.is_not(None))).all() if x is not None
+    )
+
+    jobs = list(db.scalars(select(Job).order_by(Job.created_at.desc())).all())
+    breakdown = {"closed_or_expired": 0, "stale_old": 0, "low_quality": 0, "duplicates": 0}
+    to_delete: dict[int, Job] = {}
+
+    tier_rank = {"official_company": 0, "company_ats": 1, "third_party": 2}
+    status_rank = {"active": 0, "uncertain": 1, "closed": 2}
+
+    kept_candidates: list[Job] = []
+    for job in jobs:
+        if job.id in protected_ids:
+            kept_candidates.append(job)
+            continue
+
+        pub = _as_utc(job.published_at)
+        dl = _as_utc(job.deadline_at)
+        created = _as_utc(job.created_at) or now
+        verified = _as_utc(job.last_verified_at)
+
+        if (remove_closed and job.hiring_status == "closed") or (dl is not None and dl < now):
+            to_delete[job.id] = job
+            breakdown["closed_or_expired"] += 1
+            continue
+
+        is_recently_verified = verified is not None and (now - verified).days <= unverified_age_days
+        is_stale = False
+        if pub is not None and (now - pub).days > max_age_days:
+            is_stale = True
+        elif pub is None:
+            age_days = (now - created).days
+            if job.source_tier == "third_party" and age_days > 14 and not is_recently_verified:
+                is_stale = True
+            elif job.hiring_status == "uncertain" and age_days > unverified_age_days and not is_recently_verified:
+                is_stale = True
+            elif age_days > max_age_days and not is_recently_verified:
+                is_stale = True
+
+        if is_stale:
+            to_delete[job.id] = job
+            breakdown["stale_old"] += 1
+            continue
+
+        comp_name = job.company.name if job.company else None
+        valid, _, _ = evaluate_job_relevance(
+            title=job.title or "",
+            description=job.description or "",
+            url=job.application_url or "https://company.com",
+            location=job.location or "Not specified",
+            domain=job.domain or "",
+            employment_type=job.employment_type or "internship",
+            eligibility=job.eligibility or {},
+            source_tier=job.source_tier or "third_party",
+            published_at=pub,
+            deadline_at=dl,
+            company_name=comp_name,
+        )
+        if not valid:
+            to_delete[job.id] = job
+            breakdown["low_quality"] += 1
+            continue
+
+        kept_candidates.append(job)
+
+    # Deduplicate remaining rows sharing (company_id, normalized_title)
+    groups: dict[tuple[int, str], list[Job]] = {}
+    for job in kept_candidates:
+        groups.setdefault((job.company_id, job.normalized_title), []).append(job)
+
+    for grp in groups.values():
+        if len(grp) <= 1:
+            continue
+        grp.sort(
+            key=lambda j: (
+                0 if j.id in protected_ids else 1,
+                tier_rank.get(j.source_tier or "third_party", 2),
+                status_rank.get(j.hiring_status or "uncertain", 1),
+                0 if (j.location and j.location != "Not specified") else 1,
+                -(_as_utc(j.updated_at) or now).timestamp(),
+            )
+        )
+        for dup in grp[1:]:
+            if dup.id not in protected_ids and dup.id not in to_delete:
+                to_delete[dup.id] = dup
+                breakdown["duplicates"] += 1
+
+    delete_ids = list(to_delete.keys())
+    if delete_ids:
+        db.execute(delete(JobMatch).where(JobMatch.job_id.in_(delete_ids)))
+        for notif in db.scalars(select(Notification).where(Notification.related_job_id.in_(delete_ids))).all():
+            notif.related_job_id = None
+        for job in to_delete.values():
+            db.delete(job)
+        db.commit()
+
+    remaining = len(jobs) - len(delete_ids)
+    return {
+        "deleted": len(delete_ids),
+        "remaining": remaining,
+        "breakdown": breakdown,
+        "message": (
+            f"Removed {len(delete_ids)} old/cluttered job(s) "
+            f"({breakdown['closed_or_expired']} closed/expired, {breakdown['stale_old']} stale, "
+            f"{breakdown['low_quality']} low-signal, {breakdown['duplicates']} duplicates); "
+            f"{remaining} clean listing(s) remain."
+        ),
+    }
+
+
+def _select_diverse_records(
+    records: list[tuple[dict[str, Any], str]],
+    cap: int,
+    per_company_cap: int = 6,
+) -> list[tuple[dict[str, Any], str]]:
+    """Interleave candidates round-robin by company so one large ATS board cannot monopolize the feed."""
+    if len(records) <= cap:
+        return records
+    buckets: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    for rec, sname in records:
+        key = (rec.get("company_name") or "unknown").strip().lower()
+        buckets.setdefault(key, []).append((rec, sname))
+
+    company_order = sorted(
+        buckets.keys(),
+        key=lambda k: buckets[k][0][0].get("relevance_score", 0.0),
+        reverse=True,
+    )
+    selected: list[tuple[dict[str, Any], str]] = []
+    counts: dict[str, int] = {k: 0 for k in company_order}
+    while len(selected) < cap:
+        progressed = False
+        for key in company_order:
+            if len(selected) >= cap:
+                break
+            if counts[key] >= per_company_cap or not buckets[key]:
+                continue
+            selected.append(buckets[key].pop(0))
+            counts[key] += 1
+            progressed = True
+        if not progressed:
+            break
+    return selected
 
 
 def run_discovery(
@@ -596,6 +779,7 @@ def run_discovery(
                     min(task["max_results"], max(6, max_results)),
                     task.get("include_domains"),
                     task.get("exclude_domains"),
+                    task.get("days", 45),
                 ): task
                 for task in search_plan
             }
@@ -765,6 +949,7 @@ def run_discovery(
                 profile_skills=skills,
                 profile_grad_year=profile_grad_year,
                 query=query,
+                company_name=rec.get("company_name"),
             )
             if not valid:
                 continue
@@ -780,12 +965,16 @@ def run_discovery(
         ats_records.sort(key=lambda x: x[0]["relevance_score"], reverse=True)
         third_party_records.sort(key=lambda x: x[0]["relevance_score"], reverse=True)
 
-        # Save official company website jobs and company ATS jobs first
+        # Save official company website jobs and company ATS jobs first with company diversity
         companies_found = jobs_found = official_jobs = ats_jobs = aggregator_jobs = 0
         primary_cap = max(25, max_results * 2)
-        selected_primary = official_records[:primary_cap] + ats_records[:primary_cap]
-        selected_primary.sort(key=lambda x: x[0]["relevance_score"], reverse=True)
-        selected_primary = selected_primary[:primary_cap]
+        combined_primary = official_records[:primary_cap] + ats_records[:primary_cap]
+        combined_primary.sort(key=lambda x: x[0]["relevance_score"], reverse=True)
+        selected_primary = _select_diverse_records(
+            combined_primary,
+            primary_cap,
+            per_company_cap=primary_cap if query else 6,
+        )
 
         selected_third_party: list[tuple[dict[str, Any], str]] = []
         primary_estimate = len(selected_primary)
@@ -859,6 +1048,8 @@ def run_discovery(
                         except (TypeError, ValueError):
                             pass
 
+        cleanup_summary = cleanup_stale_jobs(db)
+
         for rec, sname in selected_primary:
             c_new, j_new, _ = _persist_extracted_job(db, rec, sname)
             companies_found += int(c_new)
@@ -874,6 +1065,9 @@ def run_discovery(
             jobs_found += int(j_new)
             aggregator_jobs += int(j_new)
 
+        if profile is not None and jobs_found > 0:
+            match_all(db)
+
         run.status = "failed" if (jobs_found == 0 and len(enriched_candidates) == 0 and len(search_errors) >= len(search_plan)) else "completed"
         run.items_found = jobs_found
         run.error_message = "; ".join(search_errors[:8]) if search_errors else None
@@ -884,19 +1078,21 @@ def run_discovery(
             "aggregator_jobs": aggregator_jobs,
             "ats_boards_checked": len(board_entries) + len(unique_snowball[:8]),
             "candidates_evaluated": len(enriched_candidates),
+            "pruned_old_jobs": cleanup_summary.get("deleted", 0),
             "search_errors": len(search_errors),
         }
         db.commit()
         warning = f" ({len(search_errors)} search requests failed)" if search_errors else ""
+        pruned_note = f" Pruned {cleanup_summary['deleted']} old listing(s)." if cleanup_summary.get("deleted") else ""
         return {
             "run_id": run.id,
             "status": run.status,
             "companies_found": companies_found,
             "jobs_found": jobs_found,
             "message": (
-                f"Engine v6 discovery completed: {official_jobs} from official company websites, "
+                f"Discovery completed: {official_jobs} from official company websites, "
                 f"{ats_jobs} from company ATS portals, and {aggregator_jobs} from 3rd-party job boards "
-                f"(checked {len(board_entries) + len(unique_snowball[:8])} direct ATS boards).{warning}"
+                f"(checked {len(board_entries) + len(unique_snowball[:8])} direct ATS boards).{pruned_note}{warning}"
             ),
         }
     except Exception as exc:

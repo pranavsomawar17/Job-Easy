@@ -1482,8 +1482,14 @@ button:disabled {
 
 .filter-actions {
   display: flex;
-  gap: 8px;
+  gap: 7px;
   flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.filter-actions .secondary {
+  padding: 8px 11px;
+  font-size: 11px;
 }
 
 .results-label {

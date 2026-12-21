@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.models import Job
-from app.services.discovery import _safe_pg_int, _stipend_details
+from app.services.discovery import _safe_pg_int, _stipend_details, cleanup_stale_jobs
 from app.services.extractor import (
     classify_source_tier,
     extract_duration,
@@ -105,6 +105,7 @@ async def lifespan(app: FastAPI):
             if (job.country or "").strip().lower() in ("in", "ind", "bharat"):
                 job.country = "India"
         db.commit()
+        cleanup_stale_jobs(db)
     yield
 
 

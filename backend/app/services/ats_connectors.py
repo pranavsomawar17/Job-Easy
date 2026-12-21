@@ -14,9 +14,31 @@ from urllib.parse import urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from app.services.extractor import USER_AGENT, india_relevant
+from app.services.extractor import USER_AGENT, india_relevant, parse_datetime_safe
 
 _HTTP_TIMEOUT = 10.0
+
+_ATS_EXCLUDE_TITLE_RE = re.compile(
+    r"\b(?:senior|sr\.?|staff|principal|distinguished|fellow|director|vp|vice\s+president|"
+    r"head\s+of|manager|architect|lead|tech\s+lead|team\s+lead|mts|smts|lmts|"
+    r"member\s+of\s+technical\s+staff|sde\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|"
+    r"swe\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|"
+    r"(?:software\s+)?engineer\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|"
+    r"l[4-7]|e[4-6]|ic[3-6]|recruiter|talent\s+acquisition|account\s+executive|"
+    r"sales|bdr|sdr|customer\s+support|technical\s+support|helpdesk|facilities|"
+    r"mechanical|electrical|civil|chemical|biotech|pharmac\w*|payroll|legal|counsel|"
+    r"finance|accounting|marketing|content\s+writer|talent\s+community|"
+    r"talent\s+network|general\s+application|future\s+opportunities|expression\s+of\s+interest)\b",
+    re.I,
+)
+_ATS_EARLY_TECH_RE = re.compile(
+    r"\b(?:intern|internship|graduate|trainee|fresher|junior|entry[- ]?level|apprentice|"
+    r"software|developer|engineer|sde|swe|analyst|data\s+scien\w*|data\s+analy\w*|"
+    r"data\s+engineer\w*|machine\s+learning|ai|ml|backend|back-end|frontend|front-end|"
+    r"full\s*stack|android|ios|flutter|cloud|devops|sre|qa|sdet|automation|"
+    r"cybersecurity|security|ui/ux|product\s+design\w*|associate)\b",
+    re.I,
+)
 
 
 def _clean_html(raw: str | None) -> str:
@@ -25,21 +47,30 @@ def _clean_html(raw: str | None) -> str:
     return re.sub(r"\s+", " ", BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)).strip()
 
 
-def _quick_india_or_early_match(title: str, location: str, text: str = "") -> bool:
-    t = (title or "").lower()
-    if not india_relevant(location, f"{title} {text}", title):
+def _is_fresh_posting(published_at: Any, max_age_days: int = 60) -> bool:
+    dt = parse_datetime_safe(published_at)
+    if dt is None:
+        return True
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc) - dt).days <= max_age_days
+
+
+def _quick_india_or_early_match(
+    title: str,
+    location: str,
+    text: str = "",
+    published_at: Any = None,
+) -> bool:
+    t = (title or "").strip()
+    if not t:
         return False
-    if re.search(r"\b(?:senior|sr\.?|staff|principal|director|vp|vice\s+president|head\s+of|manager|architect|lead|sde\s*[-–]?\s*(?:ii|iii|iv|2|3)|l[567]|recruiter|account\s+executive|sales)\b", t):
+    if not _is_fresh_posting(published_at):
         return False
-    return any(
-        w in t
-        for w in (
-            "intern", "internship", "graduate", "trainee", "fresher", "junior",
-            "entry", "software", "developer", "engineer", "sde", "analyst",
-            "data", "machine learning", "ai", "ml", "backend", "frontend",
-            "full stack", "android", "cloud", "devops", "qa", "sdet", "associate",
-        )
-    )
+    if not india_relevant(location, f"{t} {text}", t):
+        return False
+    if _ATS_EXCLUDE_TITLE_RE.search(t):
+        return False
+    return bool(_ATS_EARLY_TECH_RE.search(t))
 
 
 def detect_ats_from_url(url: str) -> dict[str, str] | None:
@@ -76,7 +107,8 @@ def _fetch_greenhouse(board: str, company_hint: dict | None = None) -> list[dict
         title = item.get("title") or ""
         loc = (item.get("location") or {}).get("name") or "Not specified"
         content = _clean_html(item.get("content"))
-        if not _quick_india_or_early_match(title, loc, content):
+        published = item.get("updated_at") or item.get("first_published")
+        if not _quick_india_or_early_match(title, loc, content, published_at=published):
             continue
         pay_ranges = item.get("pay_input_ranges") or []
         structured_salary = None
@@ -115,7 +147,7 @@ def _fetch_lever(board: str, company_hint: dict | None = None) -> list[dict[str,
             if isinstance(lst, dict)
         )
         content = f"{item.get('descriptionPlain') or ''} {lists_text} {_clean_html(item.get('additional'))}".strip()
-        if not _quick_india_or_early_match(title, loc, content):
+        if not _quick_india_or_early_match(title, loc, content, published_at=item.get("createdAt")):
             continue
         out.append({
             "url": item.get("hostedUrl") or item.get("applyUrl"),
@@ -149,7 +181,7 @@ def _fetch_ashby(board: str, company_hint: dict | None = None) -> list[dict[str,
         if isinstance(comp_obj, dict):
             comp_summary = comp_obj.get("compensationTierSummary") or comp_obj.get("scrapeableCompensationSalarySummary") or ""
         content = f"{comp_summary} {_clean_html(item.get('descriptionHtml') or item.get('descriptionPlain'))}".strip()
-        if not _quick_india_or_early_match(title, loc, content):
+        if not _quick_india_or_early_match(title, loc, content, published_at=item.get("publishedDate")):
             continue
         workplace = "remote" if item.get("isRemote") else item.get("workplaceType")
         structured_salary = None
@@ -287,7 +319,7 @@ def _fetch_recruitee(board: str, company_hint: dict | None = None) -> list[dict[
         title = item.get("title") or ""
         loc = item.get("location") or ", ".join(p for p in (item.get("city"), item.get("country")) if p) or "Not specified"
         content = f"{_clean_html(item.get('description'))} {_clean_html(item.get('requirements'))}".strip()
-        if not _quick_india_or_early_match(title, loc, content):
+        if not _quick_india_or_early_match(title, loc, content, published_at=item.get("published_at")):
             continue
         salary = item.get("salary") if isinstance(item.get("salary"), dict) else None
         workplace = "remote" if item.get("remote") else ("hybrid" if item.get("hybrid") else ("onsite" if item.get("on_site") else None))
@@ -315,7 +347,7 @@ def _fetch_workday(cfg: dict[str, str], company_hint: dict | None = None) -> lis
     headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"}
 
     seen_paths: dict[str, dict] = {}
-    for term in ("intern India", "graduate India", "software India"):
+    for term in ("intern", "graduate", "fresher", "software"):
         try:
             resp = httpx.post(
                 api_url,

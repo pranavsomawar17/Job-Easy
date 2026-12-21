@@ -171,7 +171,12 @@ def _domain_score(profile: CandidateProfile, job: Job) -> float:
             return 92.0
     if "software" in job_head and any("software" in d or "backend" in d or "full stack" in d for d in domains):
         return 80.0
-    return 45.0
+    if any(
+        non_tech in job_head
+        for non_tech in ("civil", "mechanical", "electrical", "chemical", "sales", "marketing", "hr", "human resources", "finance", "accounting", "pharmacy", "supply chain", "operations", "legal")
+    ):
+        return 15.0
+    return 30.0
 
 
 _NON_INDIA_COUNTRY_RE = re.compile(

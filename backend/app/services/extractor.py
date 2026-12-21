@@ -1477,31 +1477,51 @@ def llm_rescue_missing_fields(title: str, description: str, current_fields: dict
 # ---------------------------------------------------------------------------
 
 _SENIOR_TITLE_RE = re.compile(
-    r"\b(?:senior|sr\.?|staff|principal|lead|tech\s+lead|team\s+lead|architect|manager|director|vp|"
-    r"vice\s+president|head\s+of|pmts|smts|sde\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|swe\s*[-–]?\s*(?:ii|iii|2|3)|l[567])\b",
+    r"\b(?:senior|sr\.?|staff|principal|distinguished|fellow|lead|tech\s+lead|team\s+lead|"
+    r"architect|manager|director|vp|vice\s+president|head\s+of|mts|smts|lmts|"
+    r"member\s+of\s+technical\s+staff|sde\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|"
+    r"swe\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|(?:software\s+)?engineer\s*[-–]?\s*(?:ii|iii|iv|2|3|4)|"
+    r"l[4-7]|e[4-6]|ic[3-6])\b",
     re.I,
 )
 _SPAM_ROLE_RE = re.compile(
-    r"\b(?:telecaller|telesales|field\s+sales|door\s+to\s+door|delivery\s+executive|delivery\s+partner|"
-    r"campus\s+ambassador|bpo\s+voice|customer\s+care\s+executive|cold\s+calling|insurance\s+agent|"
-    r"payroll|recruitment\s+coordinator|talent\s+acquisition|hr\s+intern|human\s+resources|"
-    r"pharmacy|pharmacist|nursing|chartered\s+accountant|accountant|legal\s+intern|tax\s+intern)\b",
+    r"\b(?:telecaller|telesales|field\s+sales|inside\s+sales|door\s+to\s+door|delivery\s+executive|"
+    r"delivery\s+partner|campus\s+ambassador|bpo\s+voice|customer\s+care\s+executive|"
+    r"customer\s+support|technical\s+support|helpdesk|service\s+desk|cold\s+calling|"
+    r"insurance\s+agent|payroll|recruitment\s+coordinator|talent\s+acquisition|hr\s+intern|"
+    r"human\s+resources|pharmacy|pharmacist|nursing|chartered\s+accountant|accountant|"
+    r"legal\s+intern|tax\s+intern|talent\s+community|talent\s+network|general\s+application|"
+    r"future\s+opportunities|expression\s+of\s+interest|submit\s+your\s+resume|"
+    r"business\s+development\s+(?:associate|intern|executive)|mechanical\s+engineer|"
+    r"electrical\s+engineer|civil\s+engineer|chemical\s+engineer|data\s+entry|"
+    r"content\s+writer|digital\s+marketing|social\s+media|seo\s+(?:intern|specialist)|"
+    r"video\s+editor|graphic\s+design\w*|operations\s+executive)\b",
     re.I,
 )
 _NON_JOB_URL_RE = re.compile(
     r"(?:/blog/|/blogs/|/news/|/press/|/article/|/articles/|/articleshow/|/interview[-_]|/salary/|/salaries/|"
-    r"/reviews/|/courses?/|/tutorial|/wiki/|/questions/|/tag/|/category/|/jobs/search|/internships/?$|/location/|"
+    r"/reviews/|/courses?/|/tutorial|/wiki/|/questions/|/tag/|/category/|/jobs/search|/job-search|"
+    r"/search-results|/internships/?$|/location/|/life-at-|/our-culture|/job-alerts|"
     r"how-to-|top-\d+-|what-is-|/jobs/role/|mass-hiring|fresher-jobs|off-campus-drive|"
-    r"/job-descriptions/|/student-entry-level-programs|/careers/internships\.html|/careers/job-openings|/join-deloitte/students)",
+    r"/job-descriptions/|/student-entry-level-programs|/careers/internships\.html|/careers/job-openings|"
+    r"/careers/students/?$|/careers/university/?$|/careers/freshers/?$|/early-careers/?$|/join-deloitte/students)",
     re.I,
 )
 _NON_JOB_TITLE_RE = re.compile(
     r"(?:^(?:top\s+\d+|how\s+to\s+|best\s+internships|jobs\s+in\s+|internships\s+in\s+|\d+[+,]?\s+(?:software|intern|developer)\s+jobs|"
     r"careers?\s+(?:at|home|overview)|about\s+careers|salary\s+for\s+|interview\s+questions|search\s+india\s+jobs|"
     r"mass\s+hiring|job\s+openings\s+at|entry\s+level\s+careers|student\s+and\s+entry-level\s+programs|"
-    r"freshers\s+it\s+jobs|today\s+fresher\s+it)|"
+    r"explore\s+internships|university\s+recruiting|early\s+careers\s+at|students\s*&\s*graduates|"
+    r"join\s+our\s+talent\s+(?:community|network)|search\s+jobs|freshers\s+it\s+jobs|today\s+fresher\s+it)|"
     r"multiple\s+companies|\b\d+\s+open\b|jobs\s+for\s+freshers|apply\s+free|get\s+hired\s+faster|"
     r"job\s+description\s*:\s*salary|internships\s+at\s+deloitte|development\s+company\s+india|services\s+india)",
+    re.I,
+)
+_ROLE_TITLE_RE = re.compile(
+    r"\b(?:intern|internship|graduate|trainee|fresher|junior|entry[- ]?level|apprentice|"
+    r"software|developer|engineer|sde|swe|programmer|data\s+scien\w*|data\s+analy\w*|"
+    r"data\s+engineer\w*|machine\s+learning|ai|ml|backend|frontend|full\s*stack|"
+    r"devops|sre|android|ios|flutter|qa|sdet|tester|analyst|scientist|associate|designer)\b",
     re.I,
 )
 
@@ -1521,6 +1541,7 @@ def evaluate_job_relevance(
     profile_skills: list[str] | None = None,
     profile_grad_year: int | None = None,
     query: str | None = None,
+    company_name: str | None = None,
 ) -> tuple[bool, float, str]:
     """Return (is_valid, relevance_score_0_to_100, rejection_reason_if_invalid)."""
     parsed = urlparse(url)
@@ -1529,25 +1550,19 @@ def evaluate_job_relevance(
         return False, 0.0, "Non-job informational or search directory URL"
     if _NON_JOB_TITLE_RE.search(title.strip()):
         return False, 0.0, "Generic directory/article title rather than a specific role"
+    if company_name == "Hiring Employer (via Job Board)":
+        return False, 0.0, "Missing identifiable hiring employer on third-party board"
 
     text = f"{title} {description or ''}".lower()
     if any(marker in text for marker in CLOSED_MARKERS):
         return False, 0.0, "Job posting explicitly states it is closed or expired"
 
-    # Must look like an actual job/internship/fresher opening
     title_low = title.lower()
-    has_role_word = any(
-        re.search(rf"\b{re.escape(term)}\b", text)
-        for term in (
-            "intern", "internship", "graduate", "trainee", "fresher", "junior",
-            "entry level", "entry-level", "software engineer", "developer", "sde",
-            "data analyst", "data scientist", "machine learning", "ai engineer",
-            "backend", "frontend", "full stack", "devops", "android", "qa engineer",
-            "product manager", "analyst", "associate", "engineer",
-        )
-    )
-    if not has_role_word:
-        return False, 0.0, "Missing technical/early-career role signal"
+    if not _ROLE_TITLE_RE.search(title_low):
+        return False, 0.0, "Missing technical/early-career role signal in title"
+
+    if source_tier == "third_party" and len(title.strip()) + len((description or "").strip()) < 55:
+        return False, 0.0, "Insufficient listing details on third-party source"
 
     if not india_relevant(location, description, title):
         return False, 0.0, "Not India-located or India-remote eligible"
@@ -1555,8 +1570,8 @@ def evaluate_job_relevance(
     now = datetime.now(timezone.utc)
     if deadline_at and deadline_at < now:
         return False, 0.0, "Application deadline has already passed"
-    if published_at and (now - published_at).days > 150:
-        return False, 0.0, "Stale job posting older than 150 days"
+    if published_at and (now - published_at).days > 60:
+        return False, 0.0, "Stale job posting older than 60 days"
     # Reject explicitly old year cohorts like "Summer 2023" or "2022 Batch"
     stale_years = [int(y) for y in re.findall(r"\b(201\d|202[0-4])\b", title)]
     if stale_years and max(stale_years) < now.year - 1:
@@ -1576,18 +1591,27 @@ def evaluate_job_relevance(
         return False, 0.0, "Non-technical high-noise role"
 
     # Compute relevance score (0-100)
-    score = 35.0
+    score = 32.0
     if source_tier == "official_company":
         score += 20.0
     elif source_tier == "company_ats":
         score += 18.0
     else:
-        score += 4.0
+        score += 3.0
 
-    if employment_type in {"internship", "graduate"}:
-        score += 15.0
+    if re.search(r"\b(?:intern|internship|graduate|trainee|fresher|new\s+grad|entry[- ]?level)\b", title_low):
+        score += 16.0
+    elif employment_type in {"internship", "graduate"}:
+        score += 14.0
     elif employment_type == "full_time" and (eligibility.get("min_experience_years") or 0) <= 1:
-        score += 10.0
+        score += 8.0
+
+    if published_at:
+        age_days = max(0, (now - published_at).days)
+        if age_days <= 14:
+            score += 10.0
+        elif age_days <= 30:
+            score += 5.0
 
     if query_low:
         q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", query_low) if len(tok) >= 2]

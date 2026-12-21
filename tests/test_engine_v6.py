@@ -796,3 +796,190 @@ def test_discovery_run_async_and_sync_routes():
         assert queued_run.finished_at is not None
         all_runs = list(db.scalars(select(AgentRun)).all())
         assert len(all_runs) == 1
+
+
+def test_ats_and_relevance_reject_level_ii_iii_substrings_and_talent_pools():
+    from app.services.ats_connectors import _quick_india_or_early_match
+
+    for bad_title in (
+        "Software Engineer II",
+        "Member of Technical Staff",
+        "Join Our Talent Community",
+        "Maintenance Supervisor",
+        "HTML Content Editor",
+        "Technical Support Specialist",
+    ):
+        assert not _quick_india_or_early_match(bad_title, "Bengaluru, India", "India role"), bad_title
+        ok, _, _ = evaluate_job_relevance(
+            bad_title,
+            "Join our team in Bengaluru, India with software engineers.",
+            "https://company.com/careers/role-1",
+            "Bengaluru, India",
+            "Software Engineering",
+            "full_time",
+            {},
+            "official_company",
+        )
+        assert not ok, bad_title
+
+    assert _quick_india_or_early_match("Software Engineer Intern", "Bengaluru, India")
+    assert _quick_india_or_early_match("AI / ML Intern", "Hyderabad, India")
+
+    ok_anon, _, _ = evaluate_job_relevance(
+        "Backend Intern",
+        "Python FastAPI internship in Bengaluru, India.",
+        "https://internshala.com/internship/1",
+        "Bengaluru, India",
+        "Backend Development",
+        "internship",
+        {},
+        "third_party",
+        company_name="Hiring Employer (via Job Board)",
+    )
+    assert not ok_anon
+
+
+def test_cleanup_stale_jobs_prunes_old_closed_duplicates_and_preserves_tracked():
+    from datetime import datetime, timedelta, timezone
+    from app.models import ApplicationTracker
+    from app.services.discovery import cleanup_stale_jobs
+
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+
+    with Session(engine) as db:
+        comp = Company(name="CleanCorp", website="https://cleancorp.in")
+        anon = Company(name="Hiring Employer (via Job Board)")
+        db.add_all([comp, anon])
+        db.flush()
+
+        fresh = Job(
+            company_id=comp.id,
+            title="Backend Engineering Intern",
+            normalized_title="backend engineering intern",
+            description="Build FastAPI services in Bengaluru, India.",
+            location="Bengaluru, India",
+            country="India",
+            employment_type="internship",
+            hiring_status="active",
+            source_tier="official_company",
+            created_at=now,
+        )
+        dup_weak = Job(
+            company_id=comp.id,
+            title="Backend Engineering Intern",
+            normalized_title="backend engineering intern",
+            description="Build FastAPI services in Bengaluru, India.",
+            location="Not specified",
+            country="India",
+            employment_type="internship",
+            hiring_status="uncertain",
+            source_tier="third_party",
+            created_at=now - timedelta(days=2),
+        )
+        closed_untracked = Job(
+            company_id=comp.id,
+            title="Closed Intern",
+            normalized_title="closed intern",
+            description="Bengaluru, India.",
+            location="Bengaluru, India",
+            country="India",
+            employment_type="internship",
+            hiring_status="closed",
+            source_tier="official_company",
+            created_at=now,
+        )
+        stale_pub = Job(
+            company_id=comp.id,
+            title="Old Graduate SDE",
+            normalized_title="old graduate sde",
+            description="Pune, India.",
+            location="Pune, India",
+            country="India",
+            employment_type="graduate",
+            hiring_status="active",
+            source_tier="official_company",
+            published_at=now - timedelta(days=65),
+            created_at=now - timedelta(days=65),
+        )
+        stale_third_party = Job(
+            company_id=comp.id,
+            title="Old Aggregator Intern",
+            normalized_title="old aggregator intern",
+            description="Pune, India.",
+            location="Pune, India",
+            country="India",
+            employment_type="internship",
+            hiring_status="uncertain",
+            source_tier="third_party",
+            created_at=now - timedelta(days=20),
+        )
+        anon_job = Job(
+            company_id=anon.id,
+            title="Software Intern",
+            normalized_title="software intern",
+            description="Bengaluru, India.",
+            location="Bengaluru, India",
+            country="India",
+            employment_type="internship",
+            hiring_status="uncertain",
+            source_tier="third_party",
+            created_at=now,
+        )
+        tracked_closed = Job(
+            company_id=comp.id,
+            title="Tracked Closed Role",
+            normalized_title="tracked closed role",
+            description="Bengaluru, India.",
+            location="Bengaluru, India",
+            country="India",
+            employment_type="internship",
+            hiring_status="closed",
+            source_tier="official_company",
+            created_at=now - timedelta(days=90),
+        )
+        db.add_all([fresh, dup_weak, closed_untracked, stale_pub, stale_third_party, anon_job, tracked_closed])
+        db.flush()
+        db.add(
+            ApplicationTracker(
+                job_id=tracked_closed.id,
+                company_name="CleanCorp",
+                job_title="Tracked Closed Role",
+                status="applied",
+            )
+        )
+        db.commit()
+
+        summary = cleanup_stale_jobs(db)
+        assert summary["deleted"] == 5
+        assert summary["remaining"] == 2
+        remaining_titles = {j.title for j in db.scalars(select(Job)).all()}
+        assert remaining_titles == {"Backend Engineering Intern", "Tracked Closed Role"}
+
+
+def test_select_diverse_records_balances_companies_and_cleanup_route():
+    from app.main import app
+    from app.services.discovery import _select_diverse_records
+
+    records = [
+        ({"company_name": "BigCo", "relevance_score": 95 - i, "title": f"Role {i}"}, "ATS")
+        for i in range(10)
+    ] + [
+        ({"company_name": "SmallCo", "relevance_score": 82, "title": "Small Role"}, "Official"),
+        ({"company_name": "OtherCo", "relevance_score": 80, "title": "Other Role"}, "Official"),
+    ]
+    selected = _select_diverse_records(records, cap=8, per_company_cap=4)
+    big_count = sum(1 for r, _ in selected if r["company_name"] == "BigCo")
+    assert big_count == 4
+    assert any(r["company_name"] == "SmallCo" for r, _ in selected)
+    assert any(r["company_name"] == "OtherCo" for r, _ in selected)
+
+    with TestClient(app) as client:
+        res = client.post("/api/v1/jobs/cleanup")
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert "deleted" in body and "remaining" in body
+
+        jobs_default = client.get("/api/v1/jobs").json()
+        assert all(j["hiring_status"] != "closed" for j in jobs_default)

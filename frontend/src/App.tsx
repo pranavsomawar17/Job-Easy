@@ -17,6 +17,7 @@ import {
   Settings,
   Sparkles,
   Target,
+  Trash2,
   Upload,
   UserRound,
   X,
@@ -359,9 +360,11 @@ export default function App() {
             const ats = Number(meta.ats_jobs || 0);
             const agg = Number(meta.aggregator_jobs || 0);
             const total = Number(matched.items_found || 0);
+            const pruned = Number(meta.pruned_old_jobs || 0);
+            const prunedMsg = pruned ? ` Pruned ${pruned} old listing(s).` : '';
             const warning = meta.search_errors ? ` (${meta.search_errors} search requests failed)` : '';
             return {
-              message: `Discovery completed (${total} new roles: ${official} official, ${ats} ATS, ${agg} 3rd-party).${warning}`,
+              message: `Discovery completed (${total} new roles: ${official} official, ${ats} ATS, ${agg} 3rd-party).${prunedMsg}${warning}`,
             };
           }
         } catch (err: any) {
@@ -379,6 +382,7 @@ export default function App() {
   const runMatch = () => act('Matching', () => api('/matching/run', { method: 'POST' }));
   const verify = () => act('Verification', () => api('/jobs/verify-all?limit=30', { method: 'POST' }));
   const reExtract = () => act('Field extraction', () => api('/jobs/re-extract?fetch_live=true', { method: 'POST' }));
+  const cleanupOldJobs = () => act('Job cleanup', () => api('/jobs/cleanup', { method: 'POST' }));
 
   const addSkill = () => {
     if (!skill.trim()) return;
@@ -993,9 +997,10 @@ export default function App() {
                       View all <ArrowUpRight size={15} />
                     </button>
                   </div>
-                  {jobs.length ? (
+                  {jobs.filter((j) => isIndiaOpportunity(j) && j.hiring_status !== 'closed').length ? (
                     <div className="job-list">
                       {jobs
+                        .filter((j) => isIndiaOpportunity(j) && j.hiring_status !== 'closed')
                         .slice()
                         .sort((a, b) => (b.match_score || 0) - (a.match_score || 0))
                         .slice(0, 4)
@@ -1121,7 +1126,7 @@ export default function App() {
                           <Activity size={14} />
                         </div>
                         <div className="rail-item-body">
-                          <b>{r.agent_name.replaceAll('_', ' ')}</b>
+                          <b>{String(r.agent_name || '').replace(/_/g, ' ')}</b>
                           <small>{r.created_at ? new Date(r.created_at).toLocaleString() : 'Recent execution'}</small>
                         </div>
                         <span className={`status ${r.status}`}>{String(r.status || '').replace(/_/g, ' ')}</span>
@@ -1284,6 +1289,9 @@ export default function App() {
                   <div className="filter-actions">
                     <button className="secondary" onClick={clearJobFilters}>
                       Clear filters
+                    </button>
+                    <button className="secondary" onClick={cleanupOldJobs} disabled={busy}>
+                      <Trash2 size={15} /> Clean old jobs
                     </button>
                     <button className="secondary" onClick={reExtract} disabled={busy}>
                       <Sparkles size={15} /> Re-extract fields
