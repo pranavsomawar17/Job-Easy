@@ -138,6 +138,7 @@ class DiscoveryRequest(BaseModel):
     max_results: int = Field(default=20, ge=1, le=50)
     include_third_party: bool = True
     max_third_party_ratio: float = Field(default=0.25, ge=0.0, le=0.5)
+    async_run: bool = False
 
 class DiscoveryResponse(BaseModel):
     run_id: int

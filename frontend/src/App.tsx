@@ -17,6 +17,7 @@ import {
   Settings,
   Sparkles,
   Target,
+  Upload,
   UserRound,
   X,
 } from 'lucide-react';
@@ -91,8 +92,8 @@ type Profile = {
   full_name: string;
   degree?: string;
   specialization?: string;
-  graduation_year?: number;
-  cgpa?: number;
+  graduation_year?: number | null;
+  cgpa?: number | null;
   preferred_locations: string[];
   preferred_domains: string[];
   work_modes: string[];
@@ -207,8 +208,29 @@ export const isIndiaOpportunity = (j: Pick<Job, 'location' | 'description' | 'co
   );
 };
 
+export const isRunActiveStatus = (status?: string | null): boolean => status === 'queued' || status === 'running';
+
+const getCurrentWeekStrip = () => {
+  const now = new Date();
+  const monthLabel = now.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  const dayIndex = (now.getDay() + 6) % 7; // Mon=0 .. Sun=6
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - dayIndex);
+  const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const days = labels.map((label, idx) => {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + idx);
+    return {
+      label,
+      date: d.getDate(),
+      isToday: idx === dayIndex,
+    };
+  });
+  return { monthLabel, days };
+};
+
 export default function App() {
-  const [profileDraft, setProfileDraft] = useState<any>({
+  const [profileDraft, setProfileDraft] = useState<Omit<Profile, 'id'>>({
     full_name: '',
     degree: 'B.Tech Computer Science',
     specialization: 'AI & Data Analytics',
@@ -226,6 +248,8 @@ export default function App() {
     work_modes: ['remote', 'hybrid', 'onsite'],
   });
   const [page, setPage] = useState('Overview');
+  const [statScope, setStatScope] = useState<'official' | 'matches'>('official');
+  const [runTab, setRunTab] = useState<'all' | 'completed' | 'alerts'>('all');
   const [jobs, setJobs] = useState<Job[]>([]);
   const [applications, setApplications] = useState<TrackedApplication[]>([]);
   const [companies, setCompanies] = useState<Company[]>([]);
@@ -310,17 +334,67 @@ export default function App() {
   };
 
   const runDiscovery = () =>
-    act('Discovery', () =>
-      api('/discovery/run', {
+    act('Discovery', async () => {
+      const start = await api('/discovery/run', {
         method: 'POST',
         body: JSON.stringify({
           query: query || null,
           max_results: 25,
           include_third_party: includeThirdParty,
           max_third_party_ratio: 0.25,
+          async_run: true,
         }),
-      })
-    );
+      });
+      if (!isRunActiveStatus(start?.status) || start?.run_id == null) {
+        return start;
+      }
+
+      setNotice(start.message || `Discovery run #${start.run_id} queued...`);
+      const deadline = Date.now() + 240_000;
+      let pollErrors = 0;
+
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        try {
+          const latestRuns = await api('/agents/runs');
+          pollErrors = 0;
+          const matched = Array.isArray(latestRuns)
+            ? latestRuns.find((r: any) => r.id === start.run_id)
+            : undefined;
+          if (!matched) continue;
+          if (matched.status === 'running') {
+            setNotice(`Discovery run #${start.run_id} running...`);
+          }
+          if (!isRunActiveStatus(matched.status)) {
+            if (matched.status === 'needs_configuration' || matched.status === 'failed') {
+              return {
+                message:
+                  matched.error_message ||
+                  `Discovery run #${start.run_id} ended with status ${matched.status}.`,
+              };
+            }
+            const meta = matched.metadata_json || {};
+            const official = Number(meta.official_jobs || 0);
+            const ats = Number(meta.ats_jobs || 0);
+            const agg = Number(meta.aggregator_jobs || 0);
+            const total = Number(matched.items_found || 0);
+            const warning = meta.search_errors ? ` (${meta.search_errors} search requests failed)` : '';
+            return {
+              message: `Discovery completed (${total} new roles: ${official} official, ${ats} ATS, ${agg} 3rd-party).${warning}`,
+            };
+          }
+        } catch (err: any) {
+          pollErrors += 1;
+          if (pollErrors > 3) {
+            throw err;
+          }
+        }
+      }
+
+      return {
+        message: `Discovery run #${start.run_id} is still running in the background. Check Discovery runs for updates.`,
+      };
+    });
   const runMatch = () => act('Matching', () => api('/matching/run', { method: 'POST' }));
   const verify = () => act('Verification', () => api('/jobs/verify-all?limit=30', { method: 'POST' }));
   const reExtract = () => act('Field extraction', () => api('/jobs/re-extract?fetch_live=true', { method: 'POST' }));
@@ -489,10 +563,43 @@ export default function App() {
     ]
   );
 
-  const officialCount = useMemo(
-    () => jobs.filter((j) => j.source_tier === 'official_company' || j.source_tier === 'company_ats').length,
-    [jobs]
+  const overviewStats = useMemo(() => {
+    const officialSite = jobs.filter((j) => j.source_tier === 'official_company').length;
+    const atsBoard = jobs.filter((j) => j.source_tier === 'company_ats').length;
+    const thirdParty = jobs.filter((j) => j.source_tier === 'third_party').length;
+    const officialTotal = officialSite + atsBoard;
+    const strongMatches = matches.filter((m) => m.score >= 70).length;
+    const verifiedActive = jobs.filter((j) => j.hiring_status === 'active' && !!j.last_verified_at).length;
+    const paid = jobs.filter((j) => j.stipend_status === 'paid').length;
+    const undisclosed = jobs.filter((j) => !j.stipend_status || j.stipend_status === 'undisclosed').length;
+    const otherComp = Math.max(0, jobs.length - paid - undisclosed);
+    const maxSource = Math.max(officialSite, atsBoard, thirdParty, 1);
+    return {
+      officialSite,
+      atsBoard,
+      thirdParty,
+      officialTotal,
+      strongMatches,
+      verifiedActive,
+      paid,
+      undisclosed,
+      otherComp,
+      maxSource,
+    };
+  }, [jobs, matches]);
+
+  const visibleRailRuns = useMemo(() => {
+    if (runTab === 'completed') return runs.filter((r) => r.status === 'completed');
+    if (runTab === 'alerts') return runs.filter((r) => r.status === 'failed' || r.status === 'needs_configuration');
+    return runs;
+  }, [runs, runTab]);
+
+  const hasRunAlerts = useMemo(
+    () => runs.some((r) => r.status === 'failed' || r.status === 'needs_configuration'),
+    [runs]
   );
+
+  const weekStrip = useMemo(() => getCurrentWeekStrip(), []);
 
   const visibleCompanies = useMemo(
     () =>
@@ -502,16 +609,108 @@ export default function App() {
     [companies, companyFolderFilter, companyStatusFilter]
   );
 
-  const stat = (label: string, value: any, sub: string, Icon: any) => (
-    <div className="stat">
-      <div className="stat-icon">
-        <Icon size={18} />
-      </div>
-      <div>
-        <span>{label}</span>
-        <strong>{value}</strong>
-        <small>{sub}</small>
-      </div>
+  const clearJobFilters = () => {
+    setQuery('');
+    setFilter('all');
+    setDomainFilter('');
+    setLocationFilter('');
+    setCountryFilter('');
+    setWorkModeFilter('');
+    setPpoFilter('');
+    setStatusFilter('');
+    setStipendStatusFilter('');
+    setSourceTierFilter('');
+    setMinScore('');
+    setMinStipend('');
+    setMinCtcLpa('');
+    setVerifiedOnly(false);
+    setSortBy('match');
+  };
+
+  const renderProfileFields = (
+    values: Omit<Profile, 'id'>,
+    onChange: (next: Omit<Profile, 'id'>) => void
+  ) => (
+    <div className="form-grid">
+      <label>
+        Full name
+        <input
+          value={values.full_name}
+          onChange={(e) => onChange({ ...values, full_name: e.target.value })}
+          placeholder="Your name"
+        />
+      </label>
+      <label>
+        Degree
+        <input
+          value={values.degree || ''}
+          onChange={(e) => onChange({ ...values, degree: e.target.value })}
+        />
+      </label>
+      <label>
+        Specialization
+        <input
+          value={values.specialization || ''}
+          onChange={(e) => onChange({ ...values, specialization: e.target.value })}
+        />
+      </label>
+      <label>
+        Graduation year
+        <input
+          type="number"
+          value={values.graduation_year || ''}
+          onChange={(e) =>
+            onChange({
+              ...values,
+              graduation_year: e.target.value ? Number(e.target.value) : null,
+            })
+          }
+        />
+      </label>
+      <label>
+        CGPA (out of 10)
+        <input
+          type="number"
+          step="0.01"
+          value={values.cgpa ?? ''}
+          onChange={(e) =>
+            onChange({
+              ...values,
+              cgpa: e.target.value ? Number(e.target.value) : null,
+            })
+          }
+        />
+      </label>
+      <label>
+        Preferred locations
+        <input
+          value={(values.preferred_locations || []).join(', ')}
+          onChange={(e) =>
+            onChange({
+              ...values,
+              preferred_locations: e.target.value
+                .split(',')
+                .map((x) => x.trim())
+                .filter(Boolean),
+            })
+          }
+        />
+      </label>
+      <label className="wide">
+        Target domains
+        <input
+          value={(values.preferred_domains || []).join(', ')}
+          onChange={(e) =>
+            onChange({
+              ...values,
+              preferred_domains: e.target.value
+                .split(',')
+                .map((x) => x.trim())
+                .filter(Boolean),
+            })
+          }
+        />
+      </label>
     </div>
   );
 
@@ -527,7 +726,7 @@ export default function App() {
     return (
       <article className="job-card" key={j.id}>
         <div className="job-main">
-          <div className="company-mark">{(j.company_name || 'H').slice(0, 1)}</div>
+          <div className="company-mark">{(j.company_name || 'H').slice(0, 1).toUpperCase()}</div>
           <div className="job-title">
             <h3>{j.title}</h3>
             <p>
@@ -544,7 +743,7 @@ export default function App() {
               )}
             </p>
           </div>
-          <div className="job-score">
+          <div className={`job-score ${(j.match_score ?? 0) >= 70 ? 'high' : ''}`}>
             <strong>
               {j.match_score ?? '—'}
               {j.match_score != null ? '%' : ''}
@@ -591,12 +790,21 @@ export default function App() {
     );
   };
 
+  const statNumerator = statScope === 'official' ? overviewStats.officialTotal : overviewStats.strongMatches;
+  const statDenominator = Math.max(jobs.length, 1);
+  const filledTicks = Math.min(20, Math.round((statNumerator / statDenominator) * 20));
+  const compDenominator = Math.max(jobs.length, 1);
+  const paidPct = Math.round((overviewStats.paid / compDenominator) * 100);
+  const undisclosedPct = Math.round((overviewStats.undisclosed / compDenominator) * 100);
+  const otherPct = Math.max(0, 100 - paidPct - undisclosedPct);
+  const isErrorNotice = /failed|error|cannot|could not|backend connection/i.test(notice);
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-icon">
-            <Radar size={21} />
+            <Radar size={20} />
           </div>
           <div>
             <b>
@@ -640,17 +848,22 @@ export default function App() {
             <span className="local-pill">
               <span className="pulse" /> System ready
             </span>
-            <button className="icon-btn" onClick={load}>
-              <RefreshCw size={17} />
+            <button className="icon-btn" onClick={load} title="Refresh workspace">
+              <RefreshCw size={16} />
             </button>
-            <button className="icon-btn">
-              <Bell size={17} />
+            <button
+              className="icon-btn"
+              onClick={() => setPage('Discovery runs')}
+              title="Discovery runs & alerts"
+            >
+              <Bell size={16} />
+              {hasRunAlerts && <span className="dot-badge" />}
             </button>
           </div>
         </header>
         <div className="content">
           {notice && (
-            <div className="notice">
+            <div className={`notice ${isErrorNotice ? 'notice-error' : ''}`}>
               <CircleHelp size={16} />
               <span>{notice}</span>
               <button onClick={() => setNotice('')}>
@@ -660,73 +873,303 @@ export default function App() {
           )}
 
           {page === 'Overview' && (
-            <>
-              <div className="page-heading">
-                <div>
-                  <div className="eyebrow">YOUR CAREER RADAR</div>
-                  <h1>Good to see you{profile?.full_name ? `, ${profile.full_name.split(' ')[0]}` : ''}.</h1>
-                  <p>Company-first internship and early-career opportunity intelligence.</p>
-                </div>
-                <button className="primary" disabled={busy} onClick={runDiscovery}>
-                  <Sparkles size={16} /> Run discovery
-                </button>
-              </div>
-              <div className="stats-grid">
-                {stat('Official & ATS jobs', officialCount, `${jobs.length} total opportunities`, BriefcaseBusiness)}
-                {stat('Strong matches', matches.filter((m) => m.score >= 70).length, '70% match or higher', Target)}
-                {stat('Companies tracked', companies.length, 'Discovered + shortlisted', Building2)}
-                {stat('Discovery runs', runs.length, 'Agent activity history', Activity)}
-              </div>
-              <div className="section-head">
-                <div>
-                  <h2>Recommended opportunities</h2>
-                  <p>Ranked against your profile and preferences.</p>
-                </div>
-                <button className="text-button" onClick={() => setPage('Discover jobs')}>
-                  View all <ArrowUpRight size={15} />
-                </button>
-              </div>
-              {jobs.length ? (
-                jobs
-                  .slice()
-                  .sort((a, b) => (b.match_score || 0) - (a.match_score || 0))
-                  .slice(0, 4)
-                  .map(jobCard)
-              ) : (
-                <div className="empty">
-                  <div className="empty-icon">
-                    <FileSearch size={25} />
-                  </div>
-                  <h3>Your opportunity feed is ready</h3>
-                  <p>Run discovery to search company career sites, ATS portals, and selected boards for relevant roles.</p>
-                  <button className="primary" onClick={runDiscovery}>
-                    <Radar size={16} /> Start discovery
-                  </button>
-                </div>
-              )}
-              <div className="section-head">
-                <div>
-                  <h2>Discovery activity</h2>
-                  <p>Recent agent executions.</p>
-                </div>
-                <button className="text-button" onClick={() => setPage('Discovery runs')}>
-                  View runs <ArrowUpRight size={15} />
-                </button>
-              </div>
-              <div className="run-list">
-                {runs.slice(0, 4).map((r) => (
-                  <div className="run-row" key={r.id}>
-                    <span className="run-dot" />
-                    <div>
-                      <b>{r.agent_name.replaceAll('_', ' ')}</b>
-                      <small>{r.created_at ? new Date(r.created_at).toLocaleString() : 'Recent execution'}</small>
+            <div className="overview-grid">
+              <div className="overview-main">
+                <section className="hero-banner">
+                  <div className="hero-copy">
+                    <div className="hero-eyebrow">
+                      <Radar size={13} /> YOUR CAREER RADAR
                     </div>
-                    <span className={`status ${r.status}`}>{r.status}</span>
+                    <h1>
+                      {profile?.full_name ? (
+                        <>
+                          Good to see you, <em>{profile.full_name.split(' ')[0]}</em>.
+                        </>
+                      ) : (
+                        <>
+                          Career radar, <em>sharper</em> every run.
+                        </>
+                      )}
+                    </h1>
+                    <p>Company-first internship and early-career opportunity intelligence across direct boards and ATS portals.</p>
                   </div>
-                ))}
-                {!runs.length && <p className="muted">No agent runs yet.</p>}
+                  <div className="hero-actions">
+                    <div className="hero-meta-row">
+                      <span className="hero-pill">
+                        <span className="pulse" /> {overviewStats.officialTotal} official &amp; ATS
+                      </span>
+                      <span className="hero-pill">{jobs.length} roles indexed</span>
+                    </div>
+                    <button className="cta-coral" disabled={busy} onClick={runDiscovery}>
+                      <Sparkles size={16} /> Run discovery
+                    </button>
+                  </div>
+                </section>
+
+                <div className="bento-row">
+                  <section className="bento-card">
+                    <div className="bento-head">
+                      <div>
+                        <h2 className="bento-title">Pipeline statistics</h2>
+                        <p className="bento-subtitle">
+                          {statScope === 'official' ? 'Official & ATS coverage' : '70%+ match readiness'}
+                        </p>
+                      </div>
+                      <div className="segmented">
+                        <button
+                          className={statScope === 'official' ? 'active' : ''}
+                          onClick={() => setStatScope('official')}
+                        >
+                          Official
+                        </button>
+                        <button
+                          className={statScope === 'matches' ? 'active' : ''}
+                          onClick={() => setStatScope('matches')}
+                        >
+                          Matches
+                        </button>
+                      </div>
+                    </div>
+                    <div className="metric-pair">
+                      <strong>{statNumerator}</strong>
+                      <span>/ {jobs.length}</span>
+                      <small>{jobs.length ? `${Math.round((statNumerator / statDenominator) * 100)}%` : '0%'}</small>
+                    </div>
+                    <div className="tick-strip" aria-hidden="true">
+                      {Array.from({ length: 20 }, (_, i) => (
+                        <span key={i} className={`tick ${i < filledTicks ? 'filled' : ''}`} />
+                      ))}
+                    </div>
+                    <div className="inset-pair">
+                      <div className="inset-tile">
+                        <div className="inset-tile-icon">
+                          <Target size={14} />
+                        </div>
+                        <strong>{overviewStats.strongMatches}</strong>
+                        <span>Strong matches</span>
+                      </div>
+                      <div className="inset-tile">
+                        <div className="inset-tile-icon">
+                          <Building2 size={14} />
+                        </div>
+                        <strong>{companies.length}</strong>
+                        <span>Companies tracked</span>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="bento-card">
+                    <div className="bento-head">
+                      <div>
+                        <h2 className="bento-title">Compensation &amp; trust</h2>
+                        <p className="bento-subtitle">Stipend / CTC classification</p>
+                      </div>
+                    </div>
+                    <div className="metric-pair">
+                      <strong>{overviewStats.verifiedActive}</strong>
+                      <span>verified</span>
+                      <small>live checked</small>
+                    </div>
+                    <div className="stacked-bar" aria-hidden="true">
+                      <span className="stacked-seg-paid" style={{ width: `${jobs.length ? paidPct : 34}%` }} />
+                      <span className="stacked-seg-undisclosed" style={{ width: `${jobs.length ? undisclosedPct : 46}%` }} />
+                      <span className="stacked-seg-other" style={{ width: `${jobs.length ? otherPct : 20}%` }} />
+                    </div>
+                    <div className="legend-list">
+                      <div className="legend-item">
+                        <span className="legend-label">
+                          <span className="legend-dot" style={{ background: '#1a7d5b' }} />
+                          Paid stipend / CTC
+                        </span>
+                        <b>{overviewStats.paid}</b>
+                      </div>
+                      <div className="legend-item">
+                        <span className="legend-label">
+                          <span className="legend-dot" style={{ background: '#a5eac5' }} />
+                          Not disclosed
+                        </span>
+                        <b>{overviewStats.undisclosed}</b>
+                      </div>
+                      <div className="legend-item">
+                        <span className="legend-label">
+                          <span className="legend-dot" style={{ background: '#f49d6e' }} />
+                          Unpaid / unclear
+                        </span>
+                        <b>{overviewStats.otherComp}</b>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="bento-card">
+                    <div className="bento-head">
+                      <div>
+                        <h2 className="bento-title">Source mix</h2>
+                        <p className="bento-subtitle">By discovery tier</p>
+                      </div>
+                    </div>
+                    <div className="bar-columns">
+                      <div className="bar-col">
+                        <span className="bar-val">{overviewStats.officialSite}</span>
+                        <div className="bar-track">
+                          <div
+                            className="bar-fill official"
+                            style={{
+                              height: `${Math.max(14, Math.round((overviewStats.officialSite / overviewStats.maxSource) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="bar-lbl">Official</span>
+                      </div>
+                      <div className="bar-col">
+                        <span className="bar-val">{overviewStats.atsBoard}</span>
+                        <div className="bar-track">
+                          <div
+                            className="bar-fill ats"
+                            style={{
+                              height: `${Math.max(14, Math.round((overviewStats.atsBoard / overviewStats.maxSource) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="bar-lbl">ATS</span>
+                      </div>
+                      <div className="bar-col">
+                        <span className="bar-val">{overviewStats.thirdParty}</span>
+                        <div className="bar-track">
+                          <div
+                            className="bar-fill third"
+                            style={{
+                              height: `${Math.max(14, Math.round((overviewStats.thirdParty / overviewStats.maxSource) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="bar-lbl">3rd Party</span>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+
+                <div>
+                  <div className="section-head">
+                    <div>
+                      <h2>Recommended opportunities</h2>
+                      <p>Ranked against your profile and preferences.</p>
+                    </div>
+                    <button className="text-button" onClick={() => setPage('Discover jobs')}>
+                      View all <ArrowUpRight size={15} />
+                    </button>
+                  </div>
+                  {jobs.length ? (
+                    <div className="job-list">
+                      {jobs
+                        .slice()
+                        .sort((a, b) => (b.match_score || 0) - (a.match_score || 0))
+                        .slice(0, 4)
+                        .map(jobCard)}
+                    </div>
+                  ) : (
+                    <div className="empty">
+                      <div className="empty-icon">
+                        <FileSearch size={24} />
+                      </div>
+                      <h3>Your opportunity feed is ready</h3>
+                      <p>Run discovery to search company career sites, ATS portals, and selected boards for relevant roles.</p>
+                      <button className="primary" onClick={runDiscovery} disabled={busy}>
+                        <Radar size={16} /> Start discovery
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            </>
+
+              <aside className="overview-rail">
+                <section className="rail-card">
+                  <div className="calendar-head">
+                    <h2>{weekStrip.monthLabel}</h2>
+                    <span className="calendar-badge">Today</span>
+                  </div>
+                  <div className="week-strip">
+                    {weekStrip.days.map((d) => (
+                      <div key={d.label} className={`day-pill ${d.isToday ? 'today' : ''}`}>
+                        <span>{d.label}</span>
+                        <b>{d.date}</b>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="quick-actions-grid">
+                    <button className="quick-action-btn" onClick={verify} disabled={busy}>
+                      <CheckCircle2 size={14} /> Verify active
+                    </button>
+                    <button className="quick-action-btn" onClick={runMatch} disabled={busy}>
+                      <Target size={14} /> Recalculate match
+                    </button>
+                    <button className="quick-action-btn" onClick={() => setPage('Discover jobs')}>
+                      <BriefcaseBusiness size={14} /> Browse roles
+                    </button>
+                    <button className="quick-action-btn" onClick={() => setPage('Companies')}>
+                      <Building2 size={14} /> Manage companies
+                    </button>
+                  </div>
+                </section>
+
+                <section className="rail-card">
+                  <div className="calendar-head">
+                    <h2>Applications</h2>
+                    <button className="text-button" onClick={() => setPage('Application tracker')}>
+                      Tracker <ArrowUpRight size={13} />
+                    </button>
+                  </div>
+                  <div className="pipeline-mini-grid">
+                    <div className="pipeline-mini-cell">
+                      <strong>{applications.length}</strong>
+                      <span>Tracked</span>
+                    </div>
+                    <div className="pipeline-mini-cell">
+                      <strong>{applications.filter((a) => a.status === 'interview' || a.status === 'assessment').length}</strong>
+                      <span>Active</span>
+                    </div>
+                    <div className="pipeline-mini-cell">
+                      <strong>{applications.filter((a) => a.status === 'selected').length}</strong>
+                      <span>Selected</span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="rail-card">
+                  <div className="calendar-head">
+                    <h2>Discovery activity</h2>
+                    <button className="text-button" onClick={() => setPage('Discovery runs')}>
+                      All runs <ArrowUpRight size={13} />
+                    </button>
+                  </div>
+                  <div className="tabs-underline">
+                    <button className={runTab === 'all' ? 'active' : ''} onClick={() => setRunTab('all')}>
+                      All ({runs.length})
+                    </button>
+                    <button className={runTab === 'completed' ? 'active' : ''} onClick={() => setRunTab('completed')}>
+                      Completed
+                    </button>
+                    <button className={runTab === 'alerts' ? 'active' : ''} onClick={() => setRunTab('alerts')}>
+                      Alerts
+                    </button>
+                  </div>
+                  <div className="rail-list">
+                    {visibleRailRuns.slice(0, 4).map((r) => (
+                      <div className="rail-item" key={r.id}>
+                        <div className="rail-item-icon">
+                          <Activity size={14} />
+                        </div>
+                        <div className="rail-item-body">
+                          <b>{r.agent_name.replaceAll('_', ' ')}</b>
+                          <small>{r.created_at ? new Date(r.created_at).toLocaleString() : 'Recent execution'}</small>
+                        </div>
+                        <span className={`status ${r.status}`}>{r.status}</span>
+                      </div>
+                    ))}
+                    {!visibleRailRuns.length && <p className="muted">No discovery runs in this tab yet.</p>}
+                  </div>
+                </section>
+              </aside>
+            </div>
           )}
 
           {page === 'Discover jobs' && (
@@ -740,6 +1183,34 @@ export default function App() {
                 <button className="primary" onClick={runDiscovery} disabled={busy}>
                   <Radar size={16} /> Discover vacancies
                 </button>
+              </div>
+              <div className="preset-bar">
+                <div className="segmented">
+                  {[
+                    ['all', 'All roles'],
+                    ['internship', 'Internships'],
+                    ['graduate', 'Graduate'],
+                    ['full_time', 'Full-time'],
+                  ].map(([val, label]) => (
+                    <button key={val} className={filter === val ? 'active' : ''} onClick={() => setFilter(val)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="segmented">
+                  <button
+                    className={sourceTierFilter === '' ? 'active' : ''}
+                    onClick={() => setSourceTierFilter('')}
+                  >
+                    All sources
+                  </button>
+                  <button
+                    className={sourceTierFilter === 'official_only' ? 'active' : ''}
+                    onClick={() => setSourceTierFilter('official_only')}
+                  >
+                    Official &amp; ATS only
+                  </button>
+                </div>
               </div>
               <div className="filter-panel">
                 <div className="filter-grid">
@@ -849,26 +1320,7 @@ export default function App() {
                     </label>
                   </div>
                   <div className="filter-actions">
-                    <button
-                      className="secondary"
-                      onClick={() => {
-                        setQuery('');
-                        setFilter('all');
-                        setDomainFilter('');
-                        setLocationFilter('');
-                        setCountryFilter('');
-                        setWorkModeFilter('');
-                        setPpoFilter('');
-                        setStatusFilter('');
-                        setStipendStatusFilter('');
-                        setSourceTierFilter('');
-                        setMinScore('');
-                        setMinStipend('');
-                        setMinCtcLpa('');
-                        setVerifiedOnly(false);
-                        setSortBy('match');
-                      }}
-                    >
+                    <button className="secondary" onClick={clearJobFilters}>
                       Clear filters
                     </button>
                     <button className="secondary" onClick={reExtract} disabled={busy}>
@@ -887,10 +1339,12 @@ export default function App() {
                 {visibleJobs.length} matching opportunities <span>· filters apply immediately</span>
               </div>
               {visibleJobs.length ? (
-                visibleJobs.map(jobCard)
+                <div className="job-list">{visibleJobs.map(jobCard)}</div>
               ) : (
                 <div className="empty compact">
-                  <FileSearch size={24} />
+                  <div className="empty-icon">
+                    <FileSearch size={22} />
+                  </div>
                   <h3>No opportunities match current filters</h3>
                   <p>Run discovery or broaden your filters.</p>
                 </div>
@@ -918,6 +1372,7 @@ export default function App() {
               </div>
               <div className="folder-summary">
                 <span>{applications.length} applications tracked</span>
+                <span>{applications.filter((a) => a.status === 'interview' || a.status === 'assessment').length} in progress</span>
                 <span>{applications.filter((a) => a.status === 'selected').length} selected</span>
                 <span>{applications.filter((a) => a.status === 'rejected').length} rejected</span>
               </div>
@@ -992,7 +1447,9 @@ export default function App() {
                 ))}
                 {!applications.length && (
                   <div className="empty">
-                    <ClipboardList />
+                    <div className="empty-icon">
+                      <ClipboardList size={22} />
+                    </div>
                     <h3>No applications tracked yet</h3>
                     <p>Go to Discover jobs and click “I applied · Track” after applying manually.</p>
                     <button className="primary" onClick={() => setPage('Discover jobs')}>
@@ -1055,7 +1512,7 @@ export default function App() {
               <div className="company-grid">
                 {visibleCompanies.map((c) => (
                   <div className="company-card company-work-card" key={c.id}>
-                    <div className="company-avatar">{c.name.slice(0, 1)}</div>
+                    <div className="company-avatar">{c.name.slice(0, 1).toUpperCase()}</div>
                     <div className="company-info">
                       <b>{c.name}</b>
                       <small>
@@ -1110,7 +1567,9 @@ export default function App() {
                 ))}
                 {!visibleCompanies.length && (
                   <div className="empty">
-                    <Building2 />
+                    <div className="empty-icon">
+                      <Building2 size={22} />
+                    </div>
                     <h3>No companies in this view</h3>
                     <p>Add a company or change the folder/status filters.</p>
                   </div>
@@ -1138,7 +1597,7 @@ export default function App() {
                 </div>
                 {runs.map((r) => (
                   <div className="run-row detailed" key={r.id}>
-                    <span className="run-dot" />
+                    <span className={`run-dot ${r.status}`} />
                     <div>
                       <b>{r.agent_name.replaceAll('_', ' ')}</b>
                       <small>{r.created_at ? new Date(r.created_at).toLocaleString() : 'Run'}</small>
@@ -1157,7 +1616,9 @@ export default function App() {
                 ))}
                 {!runs.length && (
                   <div className="empty compact">
-                    <Activity />
+                    <div className="empty-icon">
+                      <Activity size={22} />
+                    </div>
                     <p>Agent runs will appear here.</p>
                   </div>
                 )}
@@ -1194,72 +1655,9 @@ export default function App() {
                       <h2>Candidate details</h2>
                       <span>Used for eligibility and matching</span>
                     </div>
-                    <div className="form-grid">
-                      <label>
-                        Full name
-                        <input value={profile.full_name} onChange={(e) => setProfile({ ...profile, full_name: e.target.value })} />
-                      </label>
-                      <label>
-                        Degree
-                        <input value={profile.degree || ''} onChange={(e) => setProfile({ ...profile, degree: e.target.value })} />
-                      </label>
-                      <label>
-                        Specialization
-                        <input
-                          value={profile.specialization || ''}
-                          onChange={(e) => setProfile({ ...profile, specialization: e.target.value })}
-                        />
-                      </label>
-                      <label>
-                        Graduation year
-                        <input
-                          type="number"
-                          value={profile.graduation_year || ''}
-                          onChange={(e) => setProfile({ ...profile, graduation_year: Number(e.target.value) })}
-                        />
-                      </label>
-                      <label>
-                        CGPA (out of 10)
-                        <input
-                          type="number"
-                          step="0.01"
-                          value={profile.cgpa || ''}
-                          onChange={(e) => setProfile({ ...profile, cgpa: Number(e.target.value) })}
-                        />
-                      </label>
-                      <label>
-                        Preferred locations
-                        <input
-                          value={(profile.preferred_locations || []).join(', ')}
-                          onChange={(e) =>
-                            setProfile({
-                              ...profile,
-                              preferred_locations: e.target.value
-                                .split(',')
-                                .map((x) => x.trim())
-                                .filter(Boolean),
-                            })
-                          }
-                        />
-                      </label>
-                      <label className="wide">
-                        Target domains
-                        <input
-                          value={(profile.preferred_domains || []).join(', ')}
-                          onChange={(e) =>
-                            setProfile({
-                              ...profile,
-                              preferred_domains: e.target.value
-                                .split(',')
-                                .map((x) => x.trim())
-                                .filter(Boolean),
-                            })
-                          }
-                        />
-                      </label>
-                    </div>
+                    {renderProfileFields(profile, (next) => setProfile({ ...profile, ...next }))}
                   </div>
-                  <div className="panel skills-panel">
+                  <div className="panel">
                     <div className="panel-title">
                       <div>
                         <h2>Skills</h2>
@@ -1296,17 +1694,23 @@ export default function App() {
                         <p>Upload PDF, DOCX or TXT to store searchable resume text for skill &amp; fit matching.</p>
                       </div>
                     </div>
-                    <input
-                      type="file"
-                      accept=".pdf,.docx,.txt"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (!f) return;
-                        const fd = new FormData();
-                        fd.append('file', f);
-                        await act('Resume upload', () => api('/profile/resume', { method: 'POST', body: fd }));
-                      }}
-                    />
+                    <div className="resume-upload">
+                      <span>
+                        <Upload size={14} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />
+                        Choose a PDF, DOCX, or TXT file (up to 8 MB)
+                      </span>
+                      <input
+                        type="file"
+                        accept=".pdf,.docx,.txt"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const fd = new FormData();
+                          fd.append('file', f);
+                          await act('Resume upload', () => api('/profile/resume', { method: 'POST', body: fd }));
+                        }}
+                      />
+                    </div>
                   </div>
                 </>
               ) : (
@@ -1317,82 +1721,7 @@ export default function App() {
                       <p>HireHunt uses this information to discover and rank relevant roles.</p>
                     </div>
                   </div>
-                  <div className="form-grid">
-                    <label>
-                      Full name
-                      <input
-                        value={profileDraft.full_name}
-                        onChange={(e) => setProfileDraft({ ...profileDraft, full_name: e.target.value })}
-                        placeholder="Your name"
-                      />
-                    </label>
-                    <label>
-                      Degree
-                      <input
-                        value={profileDraft.degree}
-                        onChange={(e) => setProfileDraft({ ...profileDraft, degree: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Specialization
-                      <input
-                        value={profileDraft.specialization}
-                        onChange={(e) => setProfileDraft({ ...profileDraft, specialization: e.target.value })}
-                      />
-                    </label>
-                    <label>
-                      Graduation year
-                      <input
-                        type="number"
-                        value={profileDraft.graduation_year || ''}
-                        onChange={(e) =>
-                          setProfileDraft({
-                            ...profileDraft,
-                            graduation_year: e.target.value ? Number(e.target.value) : null,
-                          })
-                        }
-                      />
-                    </label>
-                    <label>
-                      CGPA (out of 10)
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={profileDraft.cgpa}
-                        onChange={(e) => setProfileDraft({ ...profileDraft, cgpa: Number(e.target.value) })}
-                      />
-                    </label>
-                    <label>
-                      Preferred locations
-                      <input
-                        value={profileDraft.preferred_locations.join(', ')}
-                        onChange={(e) =>
-                          setProfileDraft({
-                            ...profileDraft,
-                            preferred_locations: e.target.value
-                              .split(',')
-                              .map((x: string) => x.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="wide">
-                      Target domains
-                      <input
-                        value={profileDraft.preferred_domains.join(', ')}
-                        onChange={(e) =>
-                          setProfileDraft({
-                            ...profileDraft,
-                            preferred_domains: e.target.value
-                              .split(',')
-                              .map((x: string) => x.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                      />
-                    </label>
-                  </div>
+                  {renderProfileFields(profileDraft, setProfileDraft)}
                   <div style={{ marginTop: 18 }}>
                     <button className="primary" onClick={createProfile} disabled={!profileDraft.full_name.trim()}>
                       <CheckCircle2 size={16} /> Create profile

@@ -508,10 +508,24 @@ def run_discovery(
     max_results: int,
     include_third_party: bool = True,
     max_third_party_ratio: float = 0.25,
+    existing_run_id: int | None = None,
 ) -> dict[str, Any]:
-    run = AgentRun(agent_name="company_first_discovery", status="running", items_found=0)
-    db.add(run)
-    db.flush()
+    run = db.get(AgentRun, existing_run_id) if existing_run_id is not None else None
+    if run is not None:
+        run.status = "running"
+        run.started_at = run.started_at or datetime.now(timezone.utc)
+        db.commit()
+    else:
+        run = AgentRun(
+            agent_name="company_first_discovery",
+            status="running",
+            started_at=datetime.now(timezone.utc),
+            items_found=0,
+        )
+        db.add(run)
+        db.flush()
+    run_id_hint = existing_run_id if existing_run_id is not None else run.id
+    run_started_at = run.started_at
 
     profile = db.scalar(select(CandidateProfile).order_by(CandidateProfile.id))
     skills = (
@@ -528,6 +542,7 @@ def run_discovery(
     if not settings.tavily_api_key:
         run.status = "needs_configuration"
         run.error_message = "Set TAVILY_API_KEY in the backend .env file to enable live web discovery."
+        run.finished_at = datetime.now(timezone.utc)
         db.commit()
         return {
             "run_id": run.id,
@@ -862,6 +877,7 @@ def run_discovery(
         run.status = "failed" if (jobs_found == 0 and len(enriched_candidates) == 0 and len(search_errors) >= len(search_plan)) else "completed"
         run.items_found = jobs_found
         run.error_message = "; ".join(search_errors[:8]) if search_errors else None
+        run.finished_at = datetime.now(timezone.utc)
         run.metadata_json = {
             "official_jobs": official_jobs,
             "ats_jobs": ats_jobs,
@@ -885,16 +901,25 @@ def run_discovery(
         }
     except Exception as exc:
         db.rollback()
-        failed = AgentRun(
-            agent_name="company_first_discovery",
-            status="failed",
-            items_found=0,
-            error_message=str(exc)[:1000],
-        )
-        db.add(failed)
+        target_run = db.get(AgentRun, run_id_hint) if run_id_hint is not None else None
+        if target_run is None:
+            target_run = AgentRun(
+                agent_name="company_first_discovery",
+                status="failed",
+                started_at=run_started_at,
+                finished_at=datetime.now(timezone.utc),
+                items_found=0,
+                error_message=str(exc)[:1000],
+            )
+            db.add(target_run)
+        else:
+            target_run.status = "failed"
+            target_run.items_found = 0
+            target_run.error_message = str(exc)[:1000]
+            target_run.finished_at = datetime.now(timezone.utc)
         db.commit()
         return {
-            "run_id": failed.id,
+            "run_id": target_run.id,
             "status": "failed",
             "companies_found": 0,
             "jobs_found": 0,

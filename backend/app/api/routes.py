@@ -1,9 +1,10 @@
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
 from sqlalchemy.orm import Session
 from sqlalchemy import select, or_
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch, ApplicationTracker
 from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate, ApplicationCreate, ApplicationUpdate, ApplicationRead)
 from app.services.discovery import run_discovery, extract_ats_jobs, verify_job, re_extract_jobs
@@ -353,19 +354,78 @@ def run_matching(db: Session = Depends(get_db)):
     count = match_all(db)
     return {"jobs_scored": count, "message": "AI-assisted weighted matching completed."}
 
+def _run_discovery_background(
+    run_id: int,
+    query: str | None,
+    locations: list[str] | None,
+    max_results: int,
+    include_third_party: bool,
+    max_third_party_ratio: float,
+) -> None:
+    db = SessionLocal()
+    try:
+        run_discovery(
+            db=db,
+            query=query,
+            locations=locations,
+            max_results=max_results,
+            include_third_party=include_third_party,
+            max_third_party_ratio=max_third_party_ratio,
+            existing_run_id=run_id,
+        )
+    except Exception as exc:
+        db.rollback()
+        run = db.get(AgentRun, run_id)
+        if run is not None:
+            run.status = "failed"
+            run.error_message = str(exc)[:1000]
+            run.finished_at = datetime.now(timezone.utc)
+            db.commit()
+    finally:
+        db.close()
+
+
 @router.post("/discovery/run", response_model=DiscoveryResponse)
 def discovery_run(
     payload: DiscoveryRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
-    return run_discovery(
-        db=db,
+    if not payload.async_run:
+        return run_discovery(
+            db=db,
+            query=payload.query,
+            locations=payload.locations,
+            max_results=payload.max_results,
+            include_third_party=payload.include_third_party,
+            max_third_party_ratio=payload.max_third_party_ratio,
+        )
+
+    run = AgentRun(
+        agent_name="company_first_discovery",
+        status="queued",
+        items_found=0,
+        metadata_json={"query": payload.query, "async_run": True},
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    background_tasks.add_task(
+        _run_discovery_background,
+        run_id=run.id,
         query=payload.query,
         locations=payload.locations,
         max_results=payload.max_results,
         include_third_party=payload.include_third_party,
         max_third_party_ratio=payload.max_third_party_ratio,
     )
+    return {
+        "run_id": run.id,
+        "status": "queued",
+        "companies_found": 0,
+        "jobs_found": 0,
+        "message": f"Discovery run #{run.id} queued.",
+    }
 
 @router.get("/matches")
 def get_matches(limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)):
@@ -375,4 +435,4 @@ def get_matches(limit: int = Query(default=100, ge=1, le=500), db: Session = Dep
 
 @router.get("/agents/runs", response_model=list[AgentRunRead])
 def list_agent_runs(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)):
-    return list(db.scalars(select(AgentRun).order_by(AgentRun.created_at.desc()).limit(limit)).all())
+    return list(db.scalars(select(AgentRun).order_by(AgentRun.created_at.desc(), AgentRun.id.desc()).limit(limit)).all())

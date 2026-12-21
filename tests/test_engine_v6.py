@@ -1,17 +1,21 @@
 import socket
 import sys
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.base import Base
-from app.models import CandidateProfile, CandidateSkill, Company, Job
+from app.models import AgentRun, CandidateProfile, CandidateSkill, Company, Job
+from app.schemas.common import CompanyCreate
 from app.services.ats_connectors import detect_ats_from_url
-from app.services.discovery import run_discovery
+from app.services.discovery import run_discovery, verify_job
 from app.services.extractor import (
     clean_job_title,
     evaluate_job_relevance,
@@ -352,13 +356,19 @@ def test_api_routes_source_tier_ctc_filter_and_re_extract():
     with TestClient(app) as client:
         db = SessionLocal()
         try:
-            comp = Company(name="RouteTestCorp", website="https://routetest.in", careers_url="https://routetest.in/careers")
+            suffix = uuid.uuid4().hex[:8]
+            comp_name = f"RouteTestCorp_{suffix}"
+            comp = Company(
+                name=comp_name,
+                website=f"https://routetest-{suffix}.in",
+                careers_url=f"https://routetest-{suffix}.in/careers",
+            )
             db.add(comp)
             db.flush()
             j1 = Job(
                 company_id=comp.id,
                 title="Graduate SDE",
-                normalized_title="graduate sde route test",
+                normalized_title=f"graduate sde route test {suffix}",
                 description="Full time role in Pune, India. Annual CTC: 10 LPA. Skills: Python, PostgreSQL.",
                 location="Pune, India",
                 country="India",
@@ -371,7 +381,7 @@ def test_api_routes_source_tier_ctc_filter_and_re_extract():
             j2 = Job(
                 company_id=comp.id,
                 title="Web Intern",
-                normalized_title="web intern route test",
+                normalized_title=f"web intern route test {suffix}",
                 description="Bengaluru, India. Stipend ₹15,000/month.",
                 location="Bengaluru, India",
                 country="India",
@@ -394,7 +404,7 @@ def test_api_routes_source_tier_ctc_filter_and_re_extract():
         assert re_res.json()["updated"] >= 1
 
         ctc_jobs = client.get("/api/v1/jobs?source_tier=official_only&min_ctc=800000&sort=ctc").json()
-        assert any(j["title"] == "Graduate SDE" and j["ctc_min"] == 1000000 for j in ctc_jobs)
+        assert any(j["company_name"] == comp_name and j["title"] == "Graduate SDE" and j["ctc_min"] == 1000000 for j in ctc_jobs)
         assert all(j["source_tier"] in ("official_company", "company_ats") for j in ctc_jobs)
 
 
@@ -552,3 +562,237 @@ def test_fetch_page_enrichment_blocks_ssrf_and_unsafe_redirects():
         assert res["page_title"] == "Software Engineering Intern"
         assert mock_get.call_count == 2
         assert mock_get.call_args_list[1].args[0] == "https://careers.public.example/jobs/intern"
+
+
+def test_matching_rejects_empty_domain_and_foreign_in_substrings():
+    profile = CandidateProfile(
+        full_name="Test",
+        preferred_locations=["India", "Bengaluru"],
+        preferred_domains=["Software Engineering", "AI / ML"],
+        work_modes=["remote", "hybrid", "onsite"],
+    )
+
+    for empty_dom in (None, ""):
+        non_tech = Job(
+            company_id=1,
+            title="Supply Chain Operations",
+            normalized_title="supply chain operations",
+            domain=empty_dom,
+            location="Pune, India",
+            country="India",
+            employment_type="internship",
+        )
+        _, bd, _ = score_job(profile, ["Python"], non_tech, use_llm=False)
+        assert bd["domain"] < 100.0, f"Unexpected 100% domain match for domain={empty_dom!r}: {bd}"
+
+    for city, country in (
+        ("Austin, TX", "United States"),
+        ("Berlin, Germany", "Germany"),
+        ("Dublin, Ireland", "Ireland"),
+        ("Indianapolis, IN", None),
+    ):
+        foreign_job = Job(
+            company_id=1,
+            title="SWE Intern",
+            normalized_title="swe intern",
+            domain="Software Engineering",
+            location=city,
+            country=country,
+            employment_type="internship",
+        )
+        _, bd, _ = score_job(profile, ["Python"], foreign_job, use_llm=False)
+        assert bd["location"] < 50.0, f"Foreign location {city!r} scored {bd['location']}"
+
+    for city in ("Pune, IN", "Bengaluru, IND"):
+        india_job = Job(
+            company_id=1,
+            title="SWE Intern",
+            normalized_title="swe intern",
+            domain="Software Engineering",
+            location=city,
+            country="India",
+            employment_type="internship",
+        )
+        _, bd, _ = score_job(profile, ["Python"], india_job, use_llm=False)
+        assert bd["location"] == 100.0, f"India location {city!r} scored {bd['location']}"
+
+
+def test_verify_job_skips_conflicting_location_update():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    LocalSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    with LocalSession() as db:
+        comp = Company(name="ExampleTech", website="https://exampletech.com")
+        db.add(comp)
+        db.flush()
+        existing_job = Job(
+            company_id=comp.id,
+            title="Backend Intern",
+            normalized_title="backend intern",
+            location="Bengaluru, India",
+            country="India",
+            employment_type="internship",
+            application_url="https://careers.exampletech.com/jobs/1",
+            hiring_status="active",
+        )
+        target_job = Job(
+            company_id=comp.id,
+            title="Backend Intern",
+            normalized_title="backend intern",
+            location="Not specified",
+            country="India",
+            employment_type="internship",
+            application_url="https://careers.exampletech.com/jobs/2",
+            hiring_status="uncertain",
+        )
+        db.add_all([existing_job, target_job])
+        db.commit()
+
+        fake_page = {
+            "fetched": True,
+            "http_status": 200,
+            "closed": False,
+            "final_url": "https://careers.exampletech.com/jobs/2",
+            "ld_title": target_job.title,
+            "ld_description": "Backend Intern in Bengaluru, India.",
+            "ld_location": "Bengaluru, India",
+        }
+        with (
+            patch("app.services.discovery.fetch_ats_job_detail", return_value=None),
+            patch("app.services.discovery.fetch_page_enrichment", return_value=fake_page),
+        ):
+            res = verify_job(db, target_job)
+        db.commit()
+        assert res["status"] == "active"
+        assert target_job.location == "Not specified"
+
+
+def test_company_create_validates_http_urls():
+    for bad_kwargs in (
+        {"name": "SafeCorp", "careers_url": "javascript:alert(1)"},
+        {"name": "SafeCorp", "website": "ftp://safecorp.in"},
+        {"name": "SafeCorp", "careers_url": "data:text/html,hi"},
+        {"name": "   ", "website": "https://safecorp.in"},
+    ):
+        try:
+            CompanyCreate(**bad_kwargs)
+            raise AssertionError(f"Expected ValidationError for {bad_kwargs}")
+        except ValidationError:
+            pass
+
+    valid = CompanyCreate(name="  SafeCorp  ", website="https://safecorp.in", careers_url="  ")
+    assert valid.name == "SafeCorp"
+    assert valid.careers_url is None
+
+    from app.main import app
+
+    with TestClient(app) as client:
+        unique_name = f"SafeCorp_{uuid.uuid4().hex[:8]}"
+        bad_res = client.post(
+            "/api/v1/companies",
+            json={"name": unique_name, "careers_url": "javascript:alert(1)"},
+        )
+        assert bad_res.status_code in (400, 422), bad_res.text
+
+        ok_res = client.post(
+            "/api/v1/companies",
+            json={"name": unique_name, "careers_url": "https://example.com/careers"},
+        )
+        assert ok_res.status_code == 200, ok_res.text
+        assert ok_res.json()["name"] == unique_name
+
+
+def test_discovery_run_async_and_sync_routes():
+    from app.main import app
+
+    with TestClient(app) as client:
+        def _fake_async_discovery(**kwargs):
+            bg_db = kwargs["db"]
+            assert isinstance(bg_db, Session)
+            run_id = kwargs["existing_run_id"]
+            assert isinstance(run_id, int) and run_id > 0
+            queued_row = bg_db.get(AgentRun, run_id)
+            assert queued_row is not None
+            assert queued_row.status == "queued"
+            queued_row.status = "completed"
+            queued_row.items_found = 3
+            bg_db.commit()
+            return {
+                "run_id": run_id,
+                "status": "completed",
+                "companies_found": 1,
+                "jobs_found": 3,
+                "message": "async ok",
+            }
+
+        with patch("app.api.routes.run_discovery", side_effect=_fake_async_discovery) as mock_async:
+            res = client.post(
+                "/api/v1/discovery/run",
+                json={"query": "python intern", "async_run": True},
+            )
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["status"] == "queued"
+            assert isinstance(body["run_id"], int) and body["run_id"] > 0
+            assert body["companies_found"] == 0
+            assert body["jobs_found"] == 0
+            mock_async.assert_called_once()
+            call_kwargs = mock_async.call_args.kwargs
+            assert call_kwargs["existing_run_id"] == body["run_id"]
+            assert call_kwargs["query"] == "python intern"
+
+        runs_res = client.get("/api/v1/agents/runs")
+        assert runs_res.status_code == 200, runs_res.text
+        matched = [r for r in runs_res.json() if r["id"] == body["run_id"]]
+        assert len(matched) == 1
+        assert matched[0]["status"] == "completed"
+        assert matched[0]["items_found"] == 3
+
+        with patch(
+            "app.api.routes.run_discovery",
+            return_value={
+                "run_id": 999,
+                "status": "completed",
+                "companies_found": 2,
+                "jobs_found": 5,
+                "message": "sync ok",
+            },
+        ) as mock_sync:
+            sync_res = client.post(
+                "/api/v1/discovery/run",
+                json={"query": "backend intern"},
+            )
+            assert sync_res.status_code == 200, sync_res.text
+            sync_body = sync_res.json()
+            assert sync_body["status"] == "completed"
+            assert sync_body["jobs_found"] == 5
+            mock_sync.assert_called_once()
+            assert "existing_run_id" not in mock_sync.call_args.kwargs
+
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with TestingSession() as db:
+        queued_run = AgentRun(agent_name="company_first_discovery", status="queued", items_found=0)
+        db.add(queued_run)
+        db.commit()
+        db.refresh(queued_run)
+
+        with patch("app.services.discovery.settings.tavily_api_key", ""):
+            out = run_discovery(
+                db=db,
+                query="python intern",
+                locations=None,
+                max_results=10,
+                existing_run_id=queued_run.id,
+            )
+
+        assert out["run_id"] == queued_run.id
+        assert out["status"] == "needs_configuration"
+        db.refresh(queued_run)
+        assert queued_run.status == "needs_configuration"
+        assert queued_run.started_at is not None
+        assert queued_run.finished_at is not None
+        all_runs = list(db.scalars(select(AgentRun)).all())
+        assert len(all_runs) == 1

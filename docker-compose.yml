@@ -34,6 +34,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql+psycopg://hirehunt:hirehunt_dev_password@db:5432/hirehunt
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8000:8000"
     depends_on:
