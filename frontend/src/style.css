@@ -1390,6 +1390,47 @@ button:disabled {
   border-color: var(--border-subtle);
 }
 
+.heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.export-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--status-success-bd);
+  border-left: 4px solid var(--bg-forest);
+  border-radius: 20px;
+  padding: 20px;
+  margin: 0 0 16px;
+}
+
+.export-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.export-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.export-head p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.filter-grid.export-grid {
+  grid-template-columns: 2fr 1fr 1fr 1fr;
+}
+
 .filter-panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -2060,7 +2101,8 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 
-  .filter-grid {
+  .filter-grid,
+  .filter-grid.export-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -2173,6 +2215,7 @@ button:disabled {
   }
 
   .filter-grid,
+  .filter-grid.export-grid,
   .form-grid,
   .application-fields,
   .application-add {

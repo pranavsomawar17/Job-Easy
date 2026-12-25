@@ -9,6 +9,7 @@ import {
   ChevronRight,
   CircleHelp,
   ClipboardList,
+  Download,
   FileSearch,
   LayoutDashboard,
   Plus,
@@ -268,6 +269,15 @@ export default function App() {
   const [manualRole, setManualRole] = useState('');
   const [manualApplyUrl, setManualApplyUrl] = useState('');
   const [manualStatusUrl, setManualStatusUrl] = useState('');
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportLocations, setExportLocations] = useState('');
+  const [exportMinStipend, setExportMinStipend] = useState('15000');
+  const [exportMinCtcLpa, setExportMinCtcLpa] = useState('');
+  const [exportLimit, setExportLimit] = useState('50');
+  const [exportStrictLoc, setExportStrictLoc] = useState(true);
+  const [exportIncludeRemote, setExportIncludeRemote] = useState(true);
+  const [exportOfficialOnly, setExportOfficialOnly] = useState(false);
+  const [exportIncludeUndisclosed, setExportIncludeUndisclosed] = useState(false);
 
   const load = async () => {
     try {
@@ -286,6 +296,7 @@ export default function App() {
       try {
         const p = await api('/profile');
         setProfile(p);
+        setExportLocations((prev) => prev || (p?.preferred_locations || []).join(', '));
         const [s, m] = await Promise.all([api('/profile/skills'), api('/matches')]);
         setSkills(s);
         setMatches(m);
@@ -383,6 +394,51 @@ export default function App() {
   const verify = () => act('Verification', () => api('/jobs/verify-all?limit=30', { method: 'POST' }));
   const reExtract = () => act('Field extraction', () => api('/jobs/re-extract?fetch_live=true', { method: 'POST' }));
   const cleanupOldJobs = () => act('Job cleanup', () => api('/jobs/cleanup', { method: 'POST' }));
+
+  const downloadSmartExport = async () => {
+    setBusy(true);
+    setNotice('');
+    try {
+      const params = new URLSearchParams();
+      const effectiveLocs = (exportLocations || locationFilter).trim();
+      if (effectiveLocs) params.set('preferred_locations', effectiveLocs);
+      params.set('min_stipend', String(Math.max(0, Number(exportMinStipend || 0))));
+      if (exportMinCtcLpa.trim()) {
+        params.set('min_ctc', String(Math.round(Number(exportMinCtcLpa) * 100000)));
+      }
+      params.set('strict_location', String(exportStrictLoc));
+      params.set('include_remote', String(exportIncludeRemote));
+      params.set('include_undisclosed', String(exportIncludeUndisclosed));
+      params.set('official_only', String(exportOfficialOnly || sourceTierFilter === 'official_only'));
+      params.set('limit', String(Math.min(200, Math.max(1, Number(exportLimit || 50)))));
+      if (filter !== 'all') params.set('employment_type', filter);
+      if (workModeFilter) params.set('work_mode', workModeFilter);
+      if (query.trim()) params.set('q', query.trim());
+
+      const resp = await fetch(`/api/v1/jobs/export?${params.toString()}`);
+      if (!resp.ok) throw new Error((await resp.text()).slice(0, 350));
+      const text = await resp.text();
+      const count = Number(resp.headers.get('X-Export-Count') || '0');
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = 'hirehunt-smart-export.txt';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(href);
+      setNotice(
+        count > 0
+          ? `Exported ${count} preference-ranked job listing(s) with opening links to hirehunt-smart-export.txt.`
+          : 'No open listings matched your export thresholds — try lowering min stipend or disabling strict location.'
+      );
+    } catch (e: any) {
+      setNotice(`Export failed: ${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const addSkill = () => {
     if (!skill.trim()) return;
@@ -1147,10 +1203,91 @@ export default function App() {
                   <h1>Discover jobs</h1>
                   <p>Prioritizes official company websites &amp; ATS portals with controlled 3rd-party coverage.</p>
                 </div>
-                <button className="primary" onClick={runDiscovery} disabled={busy}>
-                  <Radar size={16} /> Discover vacancies
-                </button>
+                <div className="heading-actions">
+                  <button className="secondary" onClick={() => setExportOpen((o) => !o)}>
+                    <Download size={15} /> Smart export (.txt)
+                  </button>
+                  <button className="primary" onClick={runDiscovery} disabled={busy}>
+                    <Radar size={16} /> Discover vacancies
+                  </button>
+                </div>
               </div>
+              {exportOpen && (
+                <section className="export-panel">
+                  <div className="export-head">
+                    <div>
+                      <h2>Smart job export (.txt)</h2>
+                      <p>Downloads ranked open roles with direct job links tailored to your stipend &amp; location preferences.</p>
+                    </div>
+                    <button className="ghost" onClick={() => setExportOpen(false)}>
+                      <X size={14} /> Close
+                    </button>
+                  </div>
+                  <div className="filter-grid export-grid">
+                    <label>
+                      Preferred locations (comma-separated)
+                      <input
+                        value={exportLocations}
+                        onChange={(e) => setExportLocations(e.target.value)}
+                        placeholder="Pune, Bengaluru, Mumbai, Remote India"
+                      />
+                    </label>
+                    <label>
+                      Min good stipend (₹/mo)
+                      <input
+                        type="number"
+                        min="0"
+                        step="1000"
+                        value={exportMinStipend}
+                        onChange={(e) => setExportMinStipend(e.target.value)}
+                        placeholder="e.g. 15000"
+                      />
+                    </label>
+                    <label>
+                      Min CTC (LPA, optional)
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={exportMinCtcLpa}
+                        onChange={(e) => setExportMinCtcLpa(e.target.value)}
+                        placeholder="e.g. 6"
+                      />
+                    </label>
+                    <label>
+                      Max listings in file
+                      <input
+                        type="number"
+                        min="1"
+                        max="200"
+                        value={exportLimit}
+                        onChange={(e) => setExportLimit(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="filter-footer">
+                    <div className="check-group">
+                      <label className="check-filter">
+                        <input type="checkbox" checked={exportStrictLoc} onChange={(e) => setExportStrictLoc(e.target.checked)} /> Strict location match
+                      </label>
+                      <label className="check-filter">
+                        <input type="checkbox" checked={exportIncludeRemote} onChange={(e) => setExportIncludeRemote(e.target.checked)} /> Include Remote India
+                      </label>
+                      <label className="check-filter">
+                        <input type="checkbox" checked={exportOfficialOnly} onChange={(e) => setExportOfficialOnly(e.target.checked)} /> Official &amp; ATS only
+                      </label>
+                      <label className="check-filter">
+                        <input type="checkbox" checked={exportIncludeUndisclosed} onChange={(e) => setExportIncludeUndisclosed(e.target.checked)} /> Include undisclosed pay
+                      </label>
+                    </div>
+                    <div className="filter-actions">
+                      <button className="primary" onClick={downloadSmartExport} disabled={busy}>
+                        <Download size={15} /> Download .txt
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
               <div className="preset-bar">
                 <div className="segmented">
                   {[
