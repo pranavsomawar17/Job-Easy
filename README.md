@@ -66,8 +66,9 @@ HireHunt AI prioritizes official company career sites and direct ATS job boards 
 3. **Weighted Candidate Matching**
    - Scores every opportunity deterministically across **Skills (32%)**, **Education (20%)**, **Domain (18%)**, **Location (12%)**, **Experience (10%)**, and **Internship/PPO relevance (8%)**, with skill alias normalization and eligibility conflict caps.
    - Optionally blends in an **OpenAI (`gpt-4.1-mini` default)** fit explanation when `OPENAI_API_KEY` is provided.
-4. **Human-in-the-Loop Pipeline**
-   - Keeps company shortlisting, custom folders, and submitted application tracking completely under your control — HireHunt AI never auto-submits forms or bypasses logins/CAPTCHAs.
+4. **Smart Preference Export & Human-in-the-Loop Pipeline**
+   - Exports a ranked `.txt` shortlist (`GET /api/v1/jobs/export`) containing direct opening links filtered by minimum good stipend (`₹/mo`), optional annual CTC (`LPA`), preferred cities, and `Remote India` eligibility.
+   - Automatically prunes closed, expired, stale, and duplicate postings while keeping company shortlisting, custom folders, and submitted application tracking completely manual — HireHunt AI never auto-submits forms or bypasses logins/CAPTCHAs.
 
 ---
 
@@ -140,7 +141,7 @@ Open **UI:** `http://localhost:5173` · **API Docs:** `http://localhost:8000/doc
 
 1. **Set up your profile (`My profile`):** Enter your degree, graduation year, CGPA, preferred locations/domains, technical skills, and upload your resume (`.pdf`, `.docx`, or `.txt`, up to 8 MB).
 2. **Run discovery (`Overview` or `Discover jobs`):** Click **Run discovery** to pull official company roles, direct ATS openings, and bounded fallback listings, then review the breakdown in **Discovery runs**.
-3. **Filter & verify (`Discover jobs`):** Filter by source tier (`Official & ATS only`), employment type, domain, location (`India`/`IN`/`IND`), work mode, PPO status, stipend/CTC thresholds, and minimum match score, or trigger **Verify listings** and **Recalculate matches**.
+3. **Filter, clean & export (`Discover jobs`):** Filter by source tier (`Official & ATS only`), employment type, domain, location (`India`/`IN`/`IND`), work mode, PPO status, stipend/CTC thresholds, and minimum match score; click **Clean old jobs**, **Verify listings**, or **Smart export (.txt)** to download a ranked `.txt` shortlist with direct job links tailored to your stipend and location preferences.
 4. **Organize employers (`Companies`):** Add target companies, group them into custom folders, fetch public ATS openings, and update statuses manually (`discovered`, `shortlisted`, `applied`, `accepted`, `rejected`).
 5. **Track applications (`Application tracker`):** Click **I applied · Track** on any job card (or log external applications manually) to track stages (`saved`, `applied`, `assessment`, `interview`, `selected`, `rejected`, `withdrawn`), candidate-portal links, and notes.
 
