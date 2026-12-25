@@ -2,12 +2,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
+from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select, or_
 from app.db.session import SessionLocal, get_db
 from app.models import CandidateProfile, CandidateSkill, Company, CompanySource, CompanyFolder, CompanyPipeline, Job, AgentRun, JobMatch, ApplicationTracker
 from app.schemas.common import (CandidateProfileCreate, CandidateProfileRead, CompanyCreate, CompanyRead, JobRead, AgentRunRead, SkillCreate, SkillRead, DiscoveryRequest, DiscoveryResponse, CompanyFolderCreate, CompanyFolderRead, CompanyPipelineUpdate, ApplicationCreate, ApplicationUpdate, ApplicationRead)
 from app.services.discovery import cleanup_stale_jobs, run_discovery, extract_ats_jobs, verify_job, re_extract_jobs
+from app.services.export import build_smart_export
 from app.services.matching import match_all
 
 router = APIRouter()
@@ -290,6 +292,50 @@ def cleanup_old_jobs(
     db: Session = Depends(get_db),
 ):
     return cleanup_stale_jobs(db, max_age_days=max_age_days, unverified_age_days=unverified_age_days)
+
+
+@router.get("/jobs/export")
+def export_jobs_txt(
+    preferred_locations: str | None = None,
+    min_stipend: int = Query(default=15000, ge=0),
+    min_ctc: int | None = Query(default=None, ge=0),
+    strict_location: bool = True,
+    include_remote: bool = True,
+    include_undisclosed: bool = False,
+    official_only: bool = False,
+    employment_type: str | None = None,
+    work_mode: str | None = None,
+    q: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    locs_list = (
+        [item.strip() for item in preferred_locations.split(",") if item.strip()]
+        if preferred_locations is not None
+        else None
+    )
+    txt, selected = build_smart_export(
+        db,
+        preferred_locations=locs_list,
+        min_stipend=min_stipend,
+        min_ctc=min_ctc,
+        strict_location=strict_location,
+        include_remote=include_remote,
+        include_undisclosed=include_undisclosed,
+        official_only=official_only,
+        employment_type=employment_type,
+        work_mode=work_mode,
+        query=q,
+        limit=limit,
+    )
+    return PlainTextResponse(
+        content=txt,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="hirehunt-smart-export.txt"',
+            "X-Export-Count": str(len(selected)),
+        },
+    )
 
 @router.get("/applications", response_model=list[ApplicationRead])
 def list_applications(db: Session = Depends(get_db)):
